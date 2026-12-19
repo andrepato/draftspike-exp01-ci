@@ -68,6 +68,17 @@ fi
 git -C "$MLSD_DIR" checkout -q "$MLSD_CONVERT_REF"
 echo "MLSD conversion ref: $(git -C "$MLSD_DIR" rev-parse HEAD)"
 
+# Repair the environment: the workflow's env step ends with
+# `pip install -e ml-stable-diffusion` against the 1.1.1 checkout,
+# whose unversioned deps make pip re-resolve the whole graph — in run
+# 50511491272 it replaced the pinned torch 2.4.1 with torch 2.16.0
+# (which removed torch.jit.trace and killed conversion instantly) and
+# numpy with 1.23.5. Re-installing the pinned requirements restores
+# the tested stack; the editable MLSD install follows the checkout
+# directory, so it now serves the main-ref code switched to above.
+pip install -r conversion/requirements.txt
+python -c "import torch, numpy, coremltools, sklearn; print('env:', torch.__version__, numpy.__version__, coremltools.__version__, sklearn.__version__)"
+
 # SPLIT_EINSUM (v1): v2 requires latent width multiple of 512 in the
 # flattened attention — impossible at 256²/384² (see A1 model card).
 # CPU_AND_NE: the iPhone target. --bundle-resources-for-swift-cli emits

@@ -18,6 +18,10 @@ transformers==4.44.2
 huggingface-hub==0.24.6
 diffusionkit==0.4.0
 safetensors
-numpy
+# numpy 1.26.4: satisfies coremltools 8.3 / torch 2.4.1 / sklearn 1.5.1.
+# (MLSD's setup.py numpy<1.24 pin is stale; and the workflow's
+# `pip install -e` step drags numpy to 1.23.5 — convert_candidate.sh
+# re-pins this file after that step, see there.)
+numpy==1.26.4
 pillow
 scipy
