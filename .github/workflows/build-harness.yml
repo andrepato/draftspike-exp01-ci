@@ -1,0 +1,53 @@
+# DraftSpike Exp01 harness — macOS CI build (unsigned).
+# Lives at .github/workflows/build-harness.yml in the CI repo
+# (andrepato/draftspike-exp01-ci). Produces the unsigned .app
+# artifact; signing + TestFlight upload are André-present steps and
+# are NOT part of Experiment 01's autonomous scope.
+
+name: Build DraftSpike Exp01 Harness
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        working-directory: harness/app
+        run: xcodegen generate
+
+      - name: Build unsigned app (Release)
+        working-directory: harness/app
+        run: |
+          xcodebuild build \
+            -project DraftSpikeHarness.xcodeproj \
+            -scheme DraftSpikeHarness \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+
+      - name: Stage artifact
+        run: |
+          mkdir -p artifact
+          cp -R harness/build/dd/Build/Products/Release-iphoneos/DraftSpikeHarness.app artifact/
+          du -sh artifact/DraftSpikeHarness.app
+          ls artifact/DraftSpikeHarness.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DraftSpikeHarness-app-unsigned
+          path: artifact
+          retention-days: 30
