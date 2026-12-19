@@ -3,6 +3,11 @@
 # coremltools is the load-bearing pin — palettization behaviour changed
 # across majors, so do not float it.
 coremltools==8.3.0
+# coremltools 8.3 declares scikit-learn <= 1.5.1 supported; unpinned pip
+# resolved 1.7.2 (its own warning in the run logs) and the failing
+# palettization path is coremltools' sklearn k-means. Pin to the max
+# supported version.
+scikit-learn==1.5.1
 torch==2.7.1
 diffusers==0.34.0
 transformers==4.52.4

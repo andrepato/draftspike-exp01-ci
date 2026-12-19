@@ -34,9 +34,9 @@ set -euo pipefail
 ID="${1:?candidate id required (A1 A2 A3 B1 B2 C1)}"
 
 case "$ID" in
-  A1) MODEL="stabilityai/sd-turbo";            LAT=48; BITS=6; BATCH1="yes" ;;
-  A2) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=6; BATCH1="yes" ;;
-  A3) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=4; BATCH1="yes" ;;
+  A1) MODEL="stabilityai/sd-turbo";            LAT=48; BITS=6; BATCH1="--unet-batch-one" ;;
+  A2) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=6; BATCH1="--unet-batch-one" ;;
+  A3) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=4; BATCH1="--unet-batch-one" ;;
   B1) MODEL="segmind/tiny-sd";                 LAT=32; BITS=6; BATCH1="" ;;
   B2) MODEL="segmind/tiny-sd";                 LAT=32; BITS=4; BATCH1="" ;;
   C1) MODEL="Lykon/dreamshaper-8-lcm";         LAT=64; BITS=6; BATCH1="" ;;
@@ -47,29 +47,26 @@ MLSD_DIR="${MLSD_DIR:-ml-stable-diffusion}"
 OUT="conversion/out/$ID"
 mkdir -p "$OUT"
 
-# Batch-1 candidates (A1/A2/A3): the pinned conversion ref (MLSD tag
-# 1.1.1) hardcodes `batch_size = 2` in convert_unet() — the
-# --unet-batch-one flag only exists on Apple main (verified 2026-12-19:
-# 1.1.1's argparse rejects it; runs 50508632223/50508654066 failed on
-# exactly that). Apply the equivalent one-line patch to the checkout's
-# convert_unet() ONLY (convert_controlnet's identical line is untouched
-# and unused by these candidates), reproducing what --unet-batch-one
-# does on main.
-if [ -n "$BATCH1" ]; then
-  (cd "$MLSD_DIR" && python - <<'EOF'
-p = "python_coreml_stable_diffusion/torch2coreml.py"
-src = open(p).read()
-start = src.index("def convert_unet(")
-end = src.index("def convert_safety_checker(")
-seg = src[start:end]
-old = "batch_size = 2  # for classifier-free guidance"
-assert seg.count(old) == 1, "convert_unet batch line not found exactly once"
-seg = seg.replace(old, "batch_size = 1  # DraftSpike patch: batch-1 UNet (no CFG); pinned 1.1.1 has no --unet-batch-one flag")
-open(p, "w").write(src[:start] + seg + src[end:])
-print("patched convert_unet: batch_size -> 1")
-EOF
-  )
+# Conversion ref: the workflow checks out MLSD at tag 1.1.1 (baked into
+# the workflow YAML), but conversion actually runs on Apple main at the
+# pinned commit below — the same commit the Swift pipeline pins
+# (MLSD-REF.txt). Tag 1.1.1 is a dead end with the current library
+# stack, proven by three failed runs on 2026-12-19:
+#   - its argparse has no --unet-batch-one (batch hardcoded to 2);
+#   - its CLIP causal-mask monkey-patch targets
+#     modeling_clip._make_causal_mask, which transformers >= 4.35 no
+#     longer calls — with transformers 4.52 the text-encoder trace
+#     carries an unmasked -inf constant and coremltools 8.3's k-means
+#     palettization dies on it ("Input X contains infinity").
+# The published A1 anchor package was itself produced on main (its
+# README command uses --unet-batch-one, a main-only flag). So: fetch
+# the pinned main commit into the checkout and switch to it here.
+MLSD_CONVERT_REF="ea2805dc1945be20561c77e5f6d1d9a5a637cda2"
+if ! git -C "$MLSD_DIR" fetch --depth 1 origin "$MLSD_CONVERT_REF" 2>/dev/null; then
+  git -C "$MLSD_DIR" fetch origin main
 fi
+git -C "$MLSD_DIR" checkout -q "$MLSD_CONVERT_REF"
+echo "MLSD conversion ref: $(git -C "$MLSD_DIR" rev-parse HEAD)"
 
 # SPLIT_EINSUM (v1): v2 requires latent width multiple of 512 in the
 # flattened attention — impossible at 256²/384² (see A1 model card).
@@ -84,6 +81,7 @@ fi
   --attention-implementation SPLIT_EINSUM \
   --quantize-nbits "$BITS" \
   --latent-h "$LAT" --latent-w "$LAT" \
+  $BATCH1 \
   --bundle-resources-for-swift-cli \
   --compute-unit CPU_AND_NE \
   -o "$OLDPWD/$OUT/resources")

@@ -1,10 +1,20 @@
 apple/ml-stable-diffusion pinned refs for DraftSpike Experiment 01
 ====================================================================
 Conversion (python_coreml_stable_diffusion.torch2coreml):
-  Use a checkout of apple/ml-stable-diffusion at tag 1.1.1
-  (7f9c58a6c1483a6da1f398cad49eee2b38b68064a5) — the stable release
-  line whose torch2coreml produced the published community packages
-  (incl. the A1 anchor). The workflow clones it at this tag.
+  Use apple/ml-stable-diffusion main @
+  ea2805dc1945be20561c77e5f6d1d9a5a637cda2 — the same commit the
+  Swift pipeline below pins. The workflow still clones tag 1.1.1
+  (baked into the workflow YAML); convert_candidate.sh fetches this
+  commit into the checkout and switches to it before converting.
+  CHANGED 2026-12-19: the original pin was tag 1.1.1
+  (7f9c58a6c1483a6da1f398cad49eee2b38b68064a5), on the assumption it
+  produced the published packages. It did not — the A1 anchor's own
+  README command uses --unet-batch-one, which exists only on main.
+  Tag 1.1.1 failed three conversion runs on 2026-12-19: no
+  --unet-batch-one flag (batch hardcoded to 2), and its CLIP
+  causal-mask patch targets a transformers API removed in >= 4.35,
+  leaving an -inf constant that kills coremltools 8.3 palettization
+  of the text encoder under transformers 4.52.
 
 Swift pipeline (device harness):
   apple/ml-stable-diffusion main @ ea2805dc1945be20561c77e5f6d1d9a5a637cda2
