@@ -1,0 +1,106 @@
+# DraftSpike Experiment 01 — Core ML conversion on a macOS runner.
+#
+# This file must live at .github/workflows/convert-candidate.yml in the
+# CI repo (andrepato/draftspike-exp01-ci). It is kept here, commit-ready,
+# because the VM's GitHub token lacks the `workflow` scope needed to
+# push workflow files (the known SketchSpike limitation) — see
+# conversion/README.md for the one human step that installs it.
+#
+# What it does, per dispatch:
+#   1. checks out this repo + apple/ml-stable-diffusion at the pinned
+#      conversion ref (conversion/MLSD-REF.txt)
+#   2. converts ONE candidate package (A1/A2/A3/B1/B2/C1) with
+#      torch2coreml — the same command shape that produced the
+#      published A1 anchor package
+#   3. converts the TAESD preview decoder for that candidate's size
+#      and compiles it to .mlmodelc
+#   4. Mac-side verification (EXPERIMENT-01 §1): fixed prompt+seed
+#      through the diffusers reference vs the converted Core ML
+#      package; report + both PNGs are in the artifact
+#   5. uploads the package + conversion-manifest.json (bytes+sha256
+#      per file — the harness pins these) as a workflow artifact
+
+name: Convert DraftSpike Exp01 candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Candidate package to convert"
+        required: true
+        type: choice
+        options: [A2, A3, B1, B2, C1, A1]
+        default: A2
+
+jobs:
+  convert:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Check out DraftSpike Exp01 CI repo
+        uses: actions/checkout@v4
+
+      - name: Check out apple/ml-stable-diffusion (pinned conversion ref)
+        uses: actions/checkout@v4
+        with:
+          repository: apple/ml-stable-diffusion
+          ref: 1.1.1
+          path: ml-stable-diffusion
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          python3 --version
+
+      - name: Set up Python env
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install -r conversion/requirements.txt
+          pip install -e ml-stable-diffusion
+
+      - name: Convert candidate package
+        run: |
+          source .venv/bin/activate
+          bash conversion/scripts/convert_candidate.sh "${{ inputs.candidate }}"
+
+      - name: Convert + compile TAESD preview decoder
+        run: |
+          source .venv/bin/activate
+          case "${{ inputs.candidate }}" in
+            A1) LAT=48 ;;
+            C1) LAT=64 ;;
+            *)  LAT=32 ;;
+          esac
+          python conversion/scripts/convert_taesd.py --latent "$LAT" --out conversion/out/taesd
+          for pkg in conversion/out/taesd/*.mlpackage; do
+            xcrun coremlcompiler compile "$pkg" conversion/out/taesd/
+          done
+          ls -la conversion/out/taesd/
+
+      - name: Mac-side verification (fixed prompt+seed, reference vs Core ML)
+        run: |
+          source .venv/bin/activate
+          case "${{ inputs.candidate }}" in
+            A1|A2|A3) MODEL="stabilityai/sd-turbo";        STEPS=4; GUIDANCE=0;   SCHED=lcm ;;
+            B1|B2)    MODEL="segmind/tiny-sd";             STEPS=8; GUIDANCE=7.5; SCHED=dpm ;;
+            C1)       MODEL="Lykon/dreamshaper-8-lcm";     STEPS=4; GUIDANCE=1.5; SCHED=lcm ;;
+          esac
+          python conversion/scripts/verify_package.py \
+            --candidate "${{ inputs.candidate }}" \
+            --package-dir "conversion/out/${{ inputs.candidate }}/package" \
+            --model "$MODEL" --steps "$STEPS" --guidance "$GUIDANCE" \
+            --scheduler "$SCHED" \
+            --out "conversion/out/${{ inputs.candidate }}/verify"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: draftspike-exp01-${{ inputs.candidate }}
+          path: |
+            conversion/out/${{ inputs.candidate }}/package
+            conversion/out/${{ inputs.candidate }}/conversion-manifest.json
+            conversion/out/${{ inputs.candidate }}/verify
+            conversion/out/taesd
+          retention-days: 30
