@@ -52,6 +52,21 @@ def main():
         img.save(p)
         return p
 
+    # Shared initial latents — REQUIRED for a meaningful comparison.
+    # The diffusers reference seeds its initial noise from a torch
+    # Generator; the Core ML pipeline draws from numpy's RNG. Same
+    # numeric seed, completely different noise -> completely different
+    # image -> PSNR ~11 dB even for a perfect conversion (observed on
+    # runs 50514062966/50514066743, both "FAIL" on noise mismatch
+    # alone). So generate the latents ONCE and feed the identical
+    # tensor to both pipelines, at the candidate's native resolution
+    # (the compiled packages are fixed-size; a 512px reference against
+    # a 384px package also compares different compositions).
+    size = {"A1": 384, "A2": 256, "A3": 256,
+            "B1": 256, "B2": 256, "C1": 512}[args.candidate]
+    report["size"] = size
+    report["shared_latents"] = True
+
     # (a) diffusers reference
     try:
         from diffusers import StableDiffusionPipeline, LCMScheduler, DPMSolverMultistepScheduler
@@ -62,8 +77,11 @@ def main():
         else:
             pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
         g = torch.Generator("cpu").manual_seed(FIXED_SEED)
-        ref = pipe(FIXED_PROMPT, num_inference_steps=args.steps,
-                   guidance_scale=args.guidance, generator=g).images[0]
+        latents = torch.randn((1, pipe.unet.config.in_channels,
+                               size // 8, size // 8), generator=g)
+        ref = pipe(FIXED_PROMPT, height=size, width=size,
+                   num_inference_steps=args.steps,
+                   guidance_scale=args.guidance, latents=latents).images[0]
         report["reference_png"] = save(ref, "reference.png")
     except Exception as e:
         report["verdict"] = "FAIL"
@@ -74,11 +92,10 @@ def main():
     # (b) Core ML pipeline (Apple's python package — MLSD main API,
     # which differs from tag 1.1.1: the directory argument is
     # `mlpackages_dir`, there is no `force_compile`, and the pipe call
-    # takes NO seed — its initial latents come from numpy's RNG, so
-    # seed numpy directly, exactly as pipeline.py's own main() does.
-    # Height/width are read back from the loaded pipe (the compiled
-    # packages are fixed-resolution), and batch-1 packages (A*) need
-    # unet_batch_one=True.
+    # takes no seed — the shared latents from (a) are passed in
+    # explicitly instead. Height/width are read back from the loaded
+    # pipe (the compiled packages are fixed-resolution), and batch-1
+    # packages (A*) need unet_batch_one=True.
     try:
         sys.path.insert(0, os.path.join(os.getcwd(), "ml-stable-diffusion"))
         from python_coreml_stable_diffusion.pipeline import get_coreml_pipe
@@ -86,12 +103,12 @@ def main():
             pytorch_pipe=pipe, mlpackages_dir=args.package_dir,
             model_version=args.model, compute_unit="ALL",
             delete_original_pipe=False)
-        np.random.seed(FIXED_SEED)
         out = coreml_pipe(
             prompt=FIXED_PROMPT,
             height=coreml_pipe.height, width=coreml_pipe.width,
             num_inference_steps=args.steps,
             guidance_scale=args.guidance,
+            latents=latents.numpy(),
             unet_batch_one=args.candidate.startswith("A"))
         got = out["images"][0]
         report["coreml_png"] = save(got, "coreml.png")
