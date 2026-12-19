@@ -52,7 +52,11 @@ jobs:
           xcodebuild -version
           python3 --version
 
-      - name: Set up Python env
+      - name: Set up Python 3.11 (pinned toolchain)
+        uses: actions/setup-python@v5
+        with:
+                  python-version: "3.11"
+                  - name: Set up Python env
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
