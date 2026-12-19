@@ -71,17 +71,28 @@ def main():
         json.dump(report, open(os.path.join(args.out, "verify-report.json"), "w"), indent=2)
         print(json.dumps(report, indent=2)); return 1
 
-    # (b) Core ML pipeline (Apple's python package)
+    # (b) Core ML pipeline (Apple's python package — MLSD main API,
+    # which differs from tag 1.1.1: the directory argument is
+    # `mlpackages_dir`, there is no `force_compile`, and the pipe call
+    # takes NO seed — its initial latents come from numpy's RNG, so
+    # seed numpy directly, exactly as pipeline.py's own main() does.
+    # Height/width are read back from the loaded pipe (the compiled
+    # packages are fixed-resolution), and batch-1 packages (A*) need
+    # unet_batch_one=True.
     try:
         sys.path.insert(0, os.path.join(os.getcwd(), "ml-stable-diffusion"))
         from python_coreml_stable_diffusion.pipeline import get_coreml_pipe
         coreml_pipe = get_coreml_pipe(
-            pytorch_pipe=pipe, ml_packages_dir=args.package_dir,
+            pytorch_pipe=pipe, mlpackages_dir=args.package_dir,
             model_version=args.model, compute_unit="ALL",
-            delete_original_pipe=False, force_compile=False)
+            delete_original_pipe=False)
+        np.random.seed(FIXED_SEED)
         out = coreml_pipe(
-            prompt=FIXED_PROMPT, num_inference_steps=args.steps,
-            guidance_scale=args.guidance, seed=FIXED_SEED)
+            prompt=FIXED_PROMPT,
+            height=coreml_pipe.height, width=coreml_pipe.width,
+            num_inference_steps=args.steps,
+            guidance_scale=args.guidance,
+            unet_batch_one=args.candidate.startswith("A"))
         got = out["images"][0]
         report["coreml_png"] = save(got, "coreml.png")
     except Exception as e:
