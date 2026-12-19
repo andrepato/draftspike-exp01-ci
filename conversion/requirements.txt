@@ -1,0 +1,12 @@
+# Conversion environment (macOS runner). Versions follow Apple's
+# ml-stable-diffusion requirements at the pinned ref in MLSD-REF.txt;
+# coremltools is the load-bearing pin — palettization behaviour changed
+# across majors, so do not float it.
+coremltools==8.3.0
+torch==2.7.1
+diffusers==0.34.0
+transformers==4.52.4
+safetensors
+numpy
+pillow
+scipy

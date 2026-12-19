@@ -1,0 +1,18 @@
+apple/ml-stable-diffusion pinned refs for DraftSpike Experiment 01
+====================================================================
+Conversion (python_coreml_stable_diffusion.torch2coreml):
+  Use a checkout of apple/ml-stable-diffusion at tag 1.1.1
+  (7f9c58a6c1483a6da1f398cad49eee2b38b68064a5) — the stable release
+  line whose torch2coreml produced the published community packages
+  (incl. the A1 anchor). The workflow clones it at this tag.
+
+Swift pipeline (device harness):
+  apple/ml-stable-diffusion main @ ea2805dc1945be20561c77e5f6d1d9a5a637cda2
+  + LCM scheduler patch (keijiro bd0cb9ef0490bbcd146509361911ffafe366de97,
+  conflicts resolved by keeping both scheduler cases; result commit
+  a1fbc8d9dfddd744cbef676535e13b950f5ce145).
+  Vendored at harness/vendor/ml-stable-diffusion-lcm/ — see its
+  VENDORED.md. Patch file: conversion/lcm-scheduler.patch.
+  (Apple main is required for batch-1 UNet support — guidance < 1
+  skips the CFG latent duplication; keijiro's 1.2.0 tag predates it
+  and cannot run the A1 batch-1 package.)

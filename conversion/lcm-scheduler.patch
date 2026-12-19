@@ -1,0 +1,282 @@
+From a1fbc8d9dfddd744cbef676535e13b950f5ce145 Mon Sep 17 00:00:00 2001
+From: Keijiro Takahashi <keijiro@gmail.com>
+Date: Tue, 12 Mar 2024 17:02:29 +0900
+Subject: [PATCH] LCM scheduler addition
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Added a modified version of [LCMScheduler.swift](https://github.com/GuernikaCore/Schedulers/blob/main/Sources/Schedulers/LCMScheduler.swift) from GuernikaCore.
+- Added the LCM Scheduler option to StableDiffusionPipeline.
+- Modified linspace utility function to make it compatible with GuernikaCore’s one.
+---
+ .../pipeline/LCMScheduler.swift               | 167 ++++++++++++++++++
+ .../StableDiffusion/pipeline/Scheduler.swift  |  13 +-
+ .../pipeline/StableDiffusionPipeline.swift    |   4 +
+ .../pipeline/StableDiffusionXLPipeline.swift  |   1 +
+ swift/StableDiffusionCLI/main.swift           |   5 +-
+ 5 files changed, 185 insertions(+), 5 deletions(-)
+ create mode 100644 swift/StableDiffusion/pipeline/LCMScheduler.swift
+
+diff --git a/swift/StableDiffusion/pipeline/LCMScheduler.swift b/swift/StableDiffusion/pipeline/LCMScheduler.swift
+new file mode 100644
+index 0000000..9739535
+--- /dev/null
++++ b/swift/StableDiffusion/pipeline/LCMScheduler.swift
+@@ -0,0 +1,167 @@
++//
++//  LCMScheduler.swift
++//
++//
++//  Created by Guillermo Cique Fernández on 26/10/23.
++//
++
++import CoreML
++import Accelerate
++
++/// A scheduler used to compute a de-noised image
++///
++///  This implementation matches:
++///  [Hugging Face Diffusers LCMScheduler](https://github.com/huggingface/diffusers/blob/main/src/diffusers/schedulers/scheduling_lcm.py)
++///
++/// This scheduler extends the denoising procedure introduced in denoising diffusion probabilistic models (DDPMs) with
++/// non-Markovian guidance
++@available(iOS 16.2, macOS 13.1, *)
++public final class LCMScheduler: Scheduler {
++    public let trainStepCount: Int
++    public let inferenceStepCount: Int
++    public let betas: [Float]
++    public let alphas: [Float]
++    public let alphasCumProd: [Float]
++    public let finalAlphaCumProd: Float
++    public let timeSteps: [Int]
++
++    public private(set) var modelOutputs: [MLShapedArray<Float32>] = []
++    public private(set) var randomSource: RandomSource
++    
++    /// Create a scheduler that uses a pseudo linear multi-step (PLMS)  method
++    ///
++    /// - Parameters:
++    ///   - stepCount: Number of inference steps to schedule
++    ///   - originalStepCount: The original number of inference steps
++    ///   - trainStepCount: Number of training diffusion steps
++    ///   - betaSchedule: Method to schedule betas from betaStart to betaEnd
++    ///   - betaStart: The starting value of beta for inference
++    ///   - betaEnd: The end value for beta for inference
++    /// - Returns: A scheduler ready for its first step
++    public init(
++        strength: Float? = nil,
++        stepCount: Int = 4,
++        originalStepCount: Int = 50,
++        trainStepCount: Int = 1000,
++        betaSchedule: BetaSchedule = .scaledLinear,
++        betaStart: Float = 0.00085,
++        betaEnd: Float = 0.012,
++        setAlphaToOne: Bool? = nil,
++        randomSource: RandomSource
++    ) {
++        self.trainStepCount = trainStepCount
++        self.inferenceStepCount = originalStepCount
++        
++        switch betaSchedule {
++        case .linear:
++            self.betas = linspace(betaStart, betaEnd, trainStepCount)
++        case .scaledLinear:
++            self.betas = linspace(pow(betaStart, 0.5), pow(betaEnd, 0.5), trainStepCount).map({ $0 * $0 })
++        }
++
++        self.alphas = betas.map({ 1.0 - $0 })
++        var alphasCumProd = self.alphas
++        for i in 1..<alphasCumProd.count {
++            alphasCumProd[i] *= alphasCumProd[i -  1]
++        }
++        self.alphasCumProd = alphasCumProd
++        
++        // At every step in ddim, we are looking into the previous alphas_cumprod
++        // For the final step, there is no previous alphas_cumprod because we are already at 0
++        // `setAlphaToOne` decides whether we set this parameter simply to one or
++        // whether we use the final alpha of the "non-previous" one.
++        if setAlphaToOne ?? true {
++            self.finalAlphaCumProd = 1
++        } else {
++            self.finalAlphaCumProd = alphasCumProd[0]
++        }
++        
++        let stepRatio = trainStepCount / originalStepCount
++        var lcmOriginTimesteps = (1...max(1, Int(Float(originalStepCount) * (strength ?? 1)))).map {
++            $0 * stepRatio - 1
++        }
++        lcmOriginTimesteps.reverse()
++        let timestepsIndexes = linspace(0, Float(lcmOriginTimesteps.count), stepCount, endpoint: false)
++            .map { Int($0) }
++        self.timeSteps = timestepsIndexes
++            .map { lcmOriginTimesteps[$0] }
++
++        self.randomSource = randomSource
++    }
++    
++    func getScalingsForBoundaryConditionDiscrete(timeStep t: Int) -> (Double, Double) {
++        let sigmaData = 0.5 // Default: 0.5
++        let powSigmaData = pow(sigmaData, 2)
++        let scaledTimestep = Double(t * 10) // Default timestep_scaling: 10
++        let powScaledTimestep = pow(scaledTimestep, 2)
++        
++        let cSkip = powSigmaData / (pow(scaledTimestep, 2) + powSigmaData)
++        let cOut = scaledTimestep / pow((powScaledTimestep + powSigmaData), 0.5)
++        return (cSkip, cOut)
++    }
++    
++    public func step(
++        output: MLShapedArray<Float32>,
++        timeStep t: Int,
++        sample: MLShapedArray<Float32>
++    ) -> MLShapedArray<Float32> {
++        
++        let stepIndex = timeSteps.firstIndex(of: t) ?? timeSteps.count - 1
++        
++        //  1. get previous step value
++        let timeStep = Int(t)
++        let prevTimestep = Int(stepIndex < timeSteps.count - 1 ? timeSteps[stepIndex + 1] : t)
++        
++        // 2. compute alphas, betas
++        let alphaProdt = alphasCumProd[timeStep]
++        let alphaProdtPrev = prevTimestep >= 0 ? alphasCumProd[prevTimestep] : finalAlphaCumProd
++        let betaProdt = 1 - alphaProdt
++        let betaProdtPrev = 1 - alphaProdtPrev
++        
++        let sqrtAlphaProdt = sqrt(alphaProdt)
++        let sqrtBetaProdt = sqrt(betaProdt)
++        
++        // 3. Get scalings for boundary conditions
++        let (cSkip, cOut) = getScalingsForBoundaryConditionDiscrete(timeStep: t)
++        
++        // 4. Compute the predicted original sample x_0 based on the model parameterization
++        let predOriginalSample: MLShapedArray<Float32>
++        let scalarCount = output.scalarCount
++        predOriginalSample = MLShapedArray(unsafeUninitializedShape: output.shape) { scalars, _ in
++            sample.withUnsafeShapedBufferPointer { sample, _, _ in
++                output.withUnsafeShapedBufferPointer { output, _, _ in
++                    for i in 0..<scalarCount {
++                        scalars.initializeElement(at: i, to: (sample[i] - sqrtBetaProdt * output[i]) / sqrtAlphaProdt)
++                    }
++                }
++            }
++        }
++        
++        // 6. Denoise model output using boundary conditions
++        let denoised = weightedSum(
++            [cOut, cSkip],
++            [predOriginalSample, sample]
++        )
++        
++        modelOutputs.removeAll(keepingCapacity: true)
++        modelOutputs.append(denoised)
++        
++        // 7. Sample and inject noise z ~ N(0, I) for MultiStep Inference
++        // Noise is not used on the final timestep of the timestep schedule.
++        // This also means that noise is not used for one-step sampling.
++        let prevSample: MLShapedArray<Float32>
++        if t != timeSteps.last {
++            let noise = MLShapedArray<Float32>(converting: randomSource.normalShapedArray(output.shape, mean: 0.0, stdev: 1.0))
++            let sqrtAlphaProdtPrev = Double(sqrt(alphaProdtPrev))
++            let sqrtBetaProdtPrev = Double(sqrt(betaProdtPrev))
++            prevSample = weightedSum(
++                [sqrtAlphaProdtPrev, sqrtBetaProdtPrev],
++                [denoised, noise]
++            )
++        } else {
++            prevSample = denoised
++        }
++        
++        return prevSample
++    }
++}
+diff --git a/swift/StableDiffusion/pipeline/Scheduler.swift b/swift/StableDiffusion/pipeline/Scheduler.swift
+index 0a816e3..d7c5d44 100644
+--- a/swift/StableDiffusion/pipeline/Scheduler.swift
++++ b/swift/StableDiffusion/pipeline/Scheduler.swift
+@@ -349,10 +349,17 @@ public final class PNDMScheduler: Scheduler {
+ ///   - start: Start of the interval
+ ///   - end: End of the interval
+ ///   - count: The number of floats to return between [*start*, *end*]
++///   - endpoint: If true, `end` is the last sample. Otherwise, it is not included. Default is true
+ /// - Returns: Float array with *count* elements evenly spaced between at *start* and *end*
+-func linspace(_ start: Float, _ end: Float, _ count: Int) -> [Float] {
+-    let scale = (end - start) / Float(count - 1)
+-    return (0..<count).map { Float($0)*scale + start }
++func linspace(_ start: Float, _ end: Float, _ count: Int, endpoint: Bool = true) -> [Float] {
++    guard count > 1 else { return [start] }
++    let div = endpoint ? Float(count - 1) : Float(count)
++    let scale = (end - start) / div
++    var y = (0..<count).map { Float($0) * scale + start }
++    if endpoint {
++        y[count - 1] = end
++    }
++    return y
+ }
+ 
+ extension Collection {
+diff --git a/swift/StableDiffusion/pipeline/StableDiffusionPipeline.swift b/swift/StableDiffusion/pipeline/StableDiffusionPipeline.swift
+index 4f67987..7a615a1 100644
+--- a/swift/StableDiffusion/pipeline/StableDiffusionPipeline.swift
++++ b/swift/StableDiffusion/pipeline/StableDiffusionPipeline.swift
+@@ -15,6 +15,9 @@ public enum StableDiffusionScheduler {
+     case dpmSolverMultistepScheduler
+     /// Scheduler for rectified flow based multimodal diffusion transformer models
+     case discreteFlowScheduler
++    /// Latent consistency model multistep scheduler
++    case lcmScheduler
++
+ }
+ 
+ /// RNG compatible with StableDiffusionPipeline
+@@ -235,6 +238,7 @@ public struct StableDiffusionPipeline: StableDiffusionPipelineProtocol {
+             case .pndmScheduler: return PNDMScheduler(stepCount: config.stepCount)
+             case .dpmSolverMultistepScheduler: return DPMSolverMultistepScheduler(stepCount: config.stepCount, timeStepSpacing: config.schedulerTimestepSpacing)
+             case .discreteFlowScheduler: return DiscreteFlowScheduler(stepCount: config.stepCount, timeStepShift: config.schedulerTimestepShift)
++            case .lcmScheduler: return LCMScheduler(stepCount: config.stepCount, originalStepCount: config.stepCount, randomSource: randomSource(from: config.rngType, seed: config.seed))
+             }
+         }
+ 
+diff --git a/swift/StableDiffusion/pipeline/StableDiffusionXLPipeline.swift b/swift/StableDiffusion/pipeline/StableDiffusionXLPipeline.swift
+index a4aad81..a012878 100644
+--- a/swift/StableDiffusion/pipeline/StableDiffusionXLPipeline.swift
++++ b/swift/StableDiffusion/pipeline/StableDiffusionXLPipeline.swift
+@@ -177,6 +177,7 @@ public struct StableDiffusionXLPipeline: StableDiffusionPipelineProtocol {
+             case .pndmScheduler: return PNDMScheduler(stepCount: config.stepCount)
+             case .dpmSolverMultistepScheduler: return DPMSolverMultistepScheduler(stepCount: config.stepCount, timeStepSpacing: config.schedulerTimestepSpacing)
+             case .discreteFlowScheduler: return DiscreteFlowScheduler(stepCount: config.stepCount, timeStepShift: config.schedulerTimestepShift)
++            case .lcmScheduler: return LCMScheduler(stepCount: config.stepCount, randomSource: randomSource(from: config.rngType, seed: config.seed))
+             }
+         }
+ 
+diff --git a/swift/StableDiffusionCLI/main.swift b/swift/StableDiffusionCLI/main.swift
+index 7e38664..6dc3127 100644
+--- a/swift/StableDiffusionCLI/main.swift
++++ b/swift/StableDiffusionCLI/main.swift
+@@ -74,7 +74,7 @@ struct StableDiffusionSample: ParsableCommand {
+     @Option(help: "Compute units to load model with {all,cpuOnly,cpuAndGPU,cpuAndNeuralEngine}")
+     var computeUnits: ComputeUnits = .all
+ 
+-    @Option(help: "Scheduler to use, one of {pndm, dpmpp}")
++    @Option(help: "Scheduler to use, one of {pndm, dpmpp, lcm}")
+     var scheduler: SchedulerOption = .pndm
+ 
+     @Option(help: "Random number generator to use, one of {numpy, torch, nvidia}")
+@@ -346,11 +346,12 @@ enum ComputeUnits: String, ExpressibleByArgument, CaseIterable {
+ 
+ @available(iOS 16.2, macOS 13.1, *)
+ enum SchedulerOption: String, ExpressibleByArgument {
+-    case pndm, dpmpp
++    case pndm, dpmpp, lcm
+     var stableDiffusionScheduler: StableDiffusionScheduler {
+         switch self {
+         case .pndm: return .pndmScheduler
+         case .dpmpp: return .dpmSolverMultistepScheduler
++        case .lcm: return .lcmScheduler
+         }
+     }
+ }
+-- 
+2.43.0
+
