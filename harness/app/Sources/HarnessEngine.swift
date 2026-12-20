@@ -5,12 +5,12 @@ import UIKit
 
 /// Experiment 01 harness engine.
 ///
-/// Packages live in Documents/packages/<CandidateID>/ — a folder of
-/// compiled .mlmodelc components + vocab.json + merges.txt (+ the
-/// TAESDDecoder<px>.mlmodelc if the conversion included it). They
-/// arrive bundled inside the app (first-launch install from
-/// BundledPackages/, see BundledPackageInstaller) or via the Files
-/// app / import picker. A cell run loads the
+/// Packages are folders of compiled .mlmodelc components +
+/// vocab.json + merges.txt (+ the TAESDDecoder<px>.mlmodelc if the
+/// conversion included it). Bundled candidates are read in place
+/// from the app bundle's BundledPackages/ (no first-launch copy —
+/// Build 2's copy doubled the footprint); a package imported into
+/// Documents/packages/<ID> overrides the bundled one with that ID. A cell run loads the
 /// pipeline ONCE, then runs the fixed 12 prompts × 3 seeds at the
 /// cell's step count, decoding a TAESD preview from the denoised
 /// latent after every step (throttled by PreviewCadence) inside the
@@ -32,6 +32,7 @@ final class HarnessEngine: ObservableObject {
         let url: URL
         let totalBytes: Int64
         let hasTAESD: Bool
+        let isBundled: Bool
     }
 
     @Published var packages: [DiscoveredPackage] = []
@@ -57,16 +58,8 @@ final class HarnessEngine: ObservableObject {
         packagesRoot = docs.appendingPathComponent("packages")
         recorder = RunRecorder(documentsURL: docs)
         try? FileManager.default.createDirectory(at: packagesRoot, withIntermediateDirectories: true)
-        // First launch: install any packages bundled inside the app
-        // (BundledPackages/<ID>, injected at signing time) into
-        // Documents/packages — after this, discovery sees them like
-        // any imported package. One-time copy (~1 GB per candidate);
-        // later launches find the folders present and skip it.
-        if let bundledRoot = Bundle.main.resourceURL?
-            .appendingPathComponent("BundledPackages") {
-            BundledPackageInstaller.installBundledPackages(
-                bundledRoot: bundledRoot, packagesRoot: packagesRoot)
-        }
+        // No first-launch copy: bundled packages are discovered and
+        // loaded in place from the app bundle (PackageDiscovery).
         completedRuns = recorder.loadRecords().count
         refreshPackages()
     }
@@ -74,27 +67,14 @@ final class HarnessEngine: ObservableObject {
     // MARK: - Package discovery / import
 
     func refreshPackages() {
-        let fm = FileManager.default
-        var found: [DiscoveredPackage] = []
-        let dirs = (try? fm.contentsOfDirectory(at: packagesRoot,
-                                                includingPropertiesForKeys: nil)) ?? []
-        for dir in dirs {
-            guard let spec = CandidateSpec.named(dir.lastPathComponent) else { continue }
-            let required = ["Unet.mlmodelc", "TextEncoder.mlmodelc",
-                            "VAEDecoder.mlmodelc", "vocab.json", "merges.txt"]
-            guard required.allSatisfy({ fm.fileExists(atPath: dir.appendingPathComponent($0).path) })
-            else { continue }
-            var bytes: Int64 = 0
-            if let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
-                for case let f as URL in en {
-                    bytes += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-                }
-            }
-            let taesd = fm.fileExists(
-                atPath: dir.appendingPathComponent("\(spec.taesdModelName).mlmodelc").path)
-            found.append(DiscoveredPackage(spec: spec, url: dir, totalBytes: bytes, hasTAESD: taesd))
-        }
-        packages = found.sorted { $0.id < $1.id }
+        let bundledRoot = Bundle.main.resourceURL?
+            .appendingPathComponent("BundledPackages")
+        packages = PackageDiscovery.discover(documentsRoot: packagesRoot,
+                                             bundledRoot: bundledRoot)
+            .map { DiscoveredPackage(spec: $0.spec, url: $0.url,
+                                     totalBytes: $0.totalBytes,
+                                     hasTAESD: $0.hasTAESD,
+                                     isBundled: $0.isBundled) }
         if let first = packages.first, selectedPackage == nil {
             selectedPackageID = first.id
             selectedSteps = first.spec.stepOptions.last ?? 4

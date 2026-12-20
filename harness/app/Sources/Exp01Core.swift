@@ -405,56 +405,81 @@ public enum ResultsExporter {
     }
 }
 
-// MARK: - Bundled packages (first-launch install from the app bundle)
+// MARK: - Package discovery (bundled in place, no first-launch copy)
 //
-// The TestFlight build ships the candidate packages INSIDE the app
-// bundle (BundledPackages/<CandidateID>/…, injected at prepare time
-// — they are far too big for git), so the device steps are install →
-// run, with no Files copying. On first launch the app copies each
-// bundled candidate folder into Documents/packages/<ID> when that ID
-// is not already there. An existing folder — imported via Files or
-// installed by an earlier launch — is never overwritten, and the
-// import path stays exactly as it was. Foundation-only, like the
-// exporter, so the host tests pin the behaviour.
+// The TestFlight build ships candidate packages INSIDE the app bundle
+// (BundledPackages/<CandidateID>/…, injected at prepare time — they
+// are far too big for git). Build 2 copied them into Documents on
+// first launch, doubling the footprint to ~4.3 GB and freezing the
+// first screen while it copied. Discovery now reads bundled packages
+// in place: the pipeline loads .mlmodelc folders from the bundle URL
+// directly, so install footprint is the bundle alone (~2.15 GB) and
+// first launch does no copying at all. A package imported into
+// Documents/packages/<ID> still wins over the bundled one with the
+// same ID (the override path for testing a different conversion).
+// Foundation-only, like the exporter, so the host tests pin it.
 
-public enum BundledPackageInstaller {
+public enum PackageDiscovery {
 
-    /// Candidate IDs present as subfolders of the bundle's
-    /// BundledPackages folder, sorted. Folders that are not known
-    /// candidate IDs are ignored, exactly as package discovery
-    /// ignores them.
-    public static func bundledCandidateIDs(bundledRoot: URL) -> [String] {
-        let fm = FileManager.default
-        let entries = (try? fm.contentsOfDirectory(
-            at: bundledRoot, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        return entries.filter {
-            CandidateSpec.named($0.lastPathComponent) != nil
-                && ((try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false)
-        }.map { $0.lastPathComponent }.sorted()
+    /// Files a complete candidate package must contain.
+    public static let requiredFiles = ["Unet.mlmodelc", "TextEncoder.mlmodelc",
+                                       "VAEDecoder.mlmodelc", "vocab.json",
+                                       "merges.txt"]
+
+    public struct Found: Equatable {
+        public let spec: CandidateSpec
+        public let url: URL
+        public let totalBytes: Int64
+        public let hasTAESD: Bool
+        /// True when this package is read in place from the app
+        /// bundle; false for a Documents import.
+        public let isBundled: Bool
     }
 
-    /// Copy each bundled candidate folder that is missing from
-    /// packagesRoot. Returns the IDs installed by this call (empty on
-    /// later launches — the copy happens once, on first launch).
-    @discardableResult
-    public static func installBundledPackages(bundledRoot: URL, packagesRoot: URL) -> [String] {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: packagesRoot, withIntermediateDirectories: true)
-        var installed: [String] = []
-        for id in bundledCandidateIDs(bundledRoot: bundledRoot) {
-            let dest = packagesRoot.appendingPathComponent(id)
-            if fm.fileExists(atPath: dest.path) { continue }
-            do {
-                try fm.copyItem(at: bundledRoot.appendingPathComponent(id), to: dest)
-                installed.append(id)
-            } catch {
-                // A failed copy leaves no partial claim: discovery
-                // only accepts complete packages, and the next
-                // launch retries this ID.
-                try? fm.removeItem(at: dest)
+    /// Scan `documentsRoot` (imports, wins on ID clash) and
+    /// `bundledRoot` (in-bundle, read in place), returning complete
+    /// packages sorted by candidate ID. Incomplete folders and
+    /// unknown IDs are ignored in both roots. Nothing is copied.
+    public static func discover(documentsRoot: URL,
+                                bundledRoot: URL?) -> [Found] {
+        var byID: [String: Found] = [:]
+        if let bundledRoot {
+            for found in scan(root: bundledRoot, isBundled: true) {
+                byID[found.spec.id] = found
             }
         }
-        return installed
+        for found in scan(root: documentsRoot, isBundled: false) {
+            byID[found.spec.id] = found
+        }
+        return byID.values.sorted { $0.spec.id < $1.spec.id }
+    }
+
+    private static func scan(root: URL, isBundled: Bool) -> [Found] {
+        let fm = FileManager.default
+        let dirs = (try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        var found: [Found] = []
+        for dir in dirs {
+            guard let spec = CandidateSpec.named(dir.lastPathComponent),
+                  (try? dir.resourceValues(forKeys: [.isDirectoryKey]))?
+                    .isDirectory ?? false,
+                  requiredFiles.allSatisfy({
+                      fm.fileExists(atPath: dir.appendingPathComponent($0).path)
+                  }) else { continue }
+            var bytes: Int64 = 0
+            if let en = fm.enumerator(at: dir,
+                                      includingPropertiesForKeys: [.fileSizeKey]) {
+                for case let f as URL in en {
+                    bytes += Int64((try? f.resourceValues(
+                        forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                }
+            }
+            let taesd = fm.fileExists(atPath: dir.appendingPathComponent(
+                "\(spec.taesdModelName).mlmodelc").path)
+            found.append(Found(spec: spec, url: dir, totalBytes: bytes,
+                               hasTAESD: taesd, isBundled: isBundled))
+        }
+        return found
     }
 }
 

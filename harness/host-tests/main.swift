@@ -149,42 +149,55 @@ check(le32(zipData, zipData.count - 22) == 0x06054B50,
       "zip ends with the end-of-central-directory record")
 try? fm.removeItem(at: tmpRoot)
 
-// Bundled packages: first-launch install from the app bundle.
-// Fixture: BundledPackages/{A1,Unet.mlmodelc + marker, ZZ/…} and an
-// empty packages root.
-let bpRoot = tmpRoot.appendingPathComponent("bundled-test")
+// Package discovery: bundled packages read in place, no copy.
+// Fixture: BundledPackages/{A1 complete + TAESD, A2 incomplete,
+// ZZ unknown} and an empty Documents packages root.
+let bpRoot = tmpRoot.appendingPathComponent("discovery-test")
 let bundledRoot = bpRoot.appendingPathComponent("BundledPackages")
 let pkgRoot = bpRoot.appendingPathComponent("packages")
 try? fm.removeItem(at: bpRoot)
-let bundledA1 = bundledRoot.appendingPathComponent("A1")
-try! fm.createDirectory(at: bundledA1, withIntermediateDirectories: true)
-try! "weights".write(to: bundledA1.appendingPathComponent("Unet.mlmodelc"),
-                     atomically: true, encoding: .utf8)
-let bundledZZ = bundledRoot.appendingPathComponent("ZZ")
-try! fm.createDirectory(at: bundledZZ, withIntermediateDirectories: true)
-try! "junk".write(to: bundledZZ.appendingPathComponent("Unet.mlmodelc"),
-                  atomically: true, encoding: .utf8)
-check(BundledPackageInstaller.bundledCandidateIDs(bundledRoot: bundledRoot) == ["A1"],
-      "bundled scan finds known candidate IDs only")
-check(BundledPackageInstaller.bundledCandidateIDs(bundledRoot: bpRoot.appendingPathComponent("nope")) == [],
-      "bundled scan of a missing folder is empty")
-let installed1 = BundledPackageInstaller.installBundledPackages(bundledRoot: bundledRoot,
-                                                                packagesRoot: pkgRoot)
-check(installed1 == ["A1"], "first launch installs the bundled A1 package")
-check(fm.fileExists(atPath: pkgRoot.appendingPathComponent("A1/Unet.mlmodelc").path),
-      "installed package contents are in Documents/packages/A1")
-check(!fm.fileExists(atPath: pkgRoot.appendingPathComponent("ZZ").path),
-      "non-candidate bundled folder is not installed")
-// Second launch: nothing installed, and an on-device edit survives —
-// the installer must never overwrite an existing package folder.
-try! "device-edit".write(to: pkgRoot.appendingPathComponent("A1/Unet.mlmodelc"),
-                         atomically: true, encoding: .utf8)
-let installed2 = BundledPackageInstaller.installBundledPackages(bundledRoot: bundledRoot,
-                                                                packagesRoot: pkgRoot)
-check(installed2 == [], "second launch installs nothing")
-check((try? String(contentsOf: pkgRoot.appendingPathComponent("A1/Unet.mlmodelc"),
-                   encoding: .utf8)) == "device-edit",
-      "existing package folder is never overwritten")
+func makePackage(_ dir: URL, taesd: String? = nil, complete: Bool = true) {
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    var files = complete ? PackageDiscovery.requiredFiles
+                         : ["Unet.mlmodelc"]
+    if let taesd { files.append(taesd) }
+    for f in files {
+        try! "weights".write(to: dir.appendingPathComponent(f),
+                             atomically: true, encoding: .utf8)
+    }
+}
+makePackage(bundledRoot.appendingPathComponent("A1"),
+            taesd: "TAESDDecoder384.mlmodelc")
+makePackage(bundledRoot.appendingPathComponent("A2"), complete: false)
+makePackage(bundledRoot.appendingPathComponent("ZZ"))
+try! fm.createDirectory(at: pkgRoot, withIntermediateDirectories: true)
+
+let found1 = PackageDiscovery.discover(documentsRoot: pkgRoot,
+                                       bundledRoot: bundledRoot)
+check(found1.map { $0.spec.id } == ["A1"],
+      "discovery finds the complete bundled A1 only (incomplete A2 and unknown ZZ ignored)")
+check(found1.first?.isBundled == true
+      && found1.first?.url == bundledRoot.appendingPathComponent("A1"),
+      "bundled A1 is read in place from the bundle, not copied")
+check(found1.first?.hasTAESD == true, "bundled A1 TAESD decoder detected")
+check(!fm.fileExists(atPath: pkgRoot.appendingPathComponent("A1").path),
+      "discovery copies nothing into Documents (no footprint doubling)")
+check(PackageDiscovery.discover(documentsRoot: pkgRoot, bundledRoot: nil).isEmpty,
+      "no bundled root and no imports discovers nothing")
+check(PackageDiscovery.discover(
+        documentsRoot: pkgRoot,
+        bundledRoot: bpRoot.appendingPathComponent("nope")).isEmpty,
+      "missing bundled root discovers nothing, no crash")
+
+// A Documents import with the same ID overrides the bundled package.
+makePackage(pkgRoot.appendingPathComponent("A1"))
+let found2 = PackageDiscovery.discover(documentsRoot: pkgRoot,
+                                       bundledRoot: bundledRoot)
+check(found2.count == 1 && found2.first?.isBundled == false
+      && found2.first?.url == pkgRoot.appendingPathComponent("A1"),
+      "imported A1 overrides bundled A1")
+check(found2.first?.hasTAESD == false,
+      "override reports its own contents (no TAESD), not the bundled one's")
 try? fm.removeItem(at: bpRoot)
 
 print(failures == 0 ? "ALL HOST TESTS PASS" : "\(failures) FAILURES")

@@ -14,9 +14,9 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Package (Documents/packages/<ID>)") {
+                Section("Package") {
                     if engine.packages.isEmpty {
-                        Text("No complete package found. Copy a candidate folder (A1, A2, A3, B1, B2 or C1 — .mlmodelc set + vocab.json + merges.txt) into the app's packages folder via Files, or import it below.")
+                        Text("No complete package found. Bundled candidates load from inside the app; alternatively import a candidate folder (A1, A2, A3, B1, B2 or C1) below.")
                             .font(.footnote)
                     } else {
                         Picker("Candidate", selection: $engine.selectedPackageID) {
@@ -30,6 +30,7 @@ struct ContentView: View {
                             }
                         }
                         if let pkg = engine.selectedPackage {
+                            LabeledContent("Source", value: pkg.isBundled ? "bundled in app" : "imported")
                             LabeledContent("On disk", value: "\(pkg.totalBytes) bytes")
                             LabeledContent("TAESD preview", value: pkg.hasTAESD ? "included" : "MISSING — previews will not decode")
                             LabeledContent("Baked size", value: "\(pkg.spec.imageSize)×\(pkg.spec.imageSize)")
