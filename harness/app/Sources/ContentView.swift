@@ -1,12 +1,15 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Experiment 01 harness UI — deliberately minimal: pick a package,
 /// pick a step count (the cell), run the fixed 36-run cell, watch the
-/// live TAESD preview, share the results folder's CSV when done.
+/// live TAESD preview, then export the whole results folder as one
+/// zip from the share sheet.
 struct ContentView: View {
     @StateObject private var engine = HarnessEngine()
     @State private var importing = false
+    @State private var sharePayload: SharePayload?
 
     var body: some View {
         NavigationStack {
@@ -79,8 +82,13 @@ struct ContentView: View {
                 }
 
                 Section("Results") {
-                    Text("Documents/exp01-results/runs.csv + runs.json + per-run PNGs. Share runs.csv from the Files app (On My iPhone → DraftSpike Harness → exp01-results) for scoring.")
+                    Text("Everything under Documents/exp01-results/ — runs.csv, runs.json and every run's PNGs — in one zip, ready to AirDrop or drop into chat for scoring.")
                         .font(.footnote)
+                    Button("Export results (.zip)") { runExport() }
+                        .disabled(engine.isRunning)
+                    if !engine.exportMessage.isEmpty {
+                        Text(engine.exportMessage).font(.footnote)
+                    }
                     Button("Refresh packages") { engine.refreshPackages() }
                 }
             }
@@ -92,6 +100,38 @@ struct ContentView: View {
                     engine.importPackage(from: url)
                 }
             }
+            .sheet(item: $sharePayload) { payload in
+                ShareSheet(items: [payload.url])
+            }
         }
     }
+
+    /// Export reads the results folder from disk, so it works from a
+    /// cold launch before any new run. Every outcome lands in
+    /// exportMessage — created (with the archive's size), no results
+    /// yet, or the failure — never silence.
+    private func runExport() {
+        switch engine.exportResultsZip() {
+        case .ready(let url, let bytes):
+            engine.exportMessage = "Created \(url.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)))."
+            sharePayload = SharePayload(url: url)
+        case .noResults:
+            engine.exportMessage = "No results yet — run a cell first, then export. Nothing was zipped."
+        case .failed(let message):
+            engine.exportMessage = "Export failed: \(message)"
+        }
+    }
+}
+
+private struct SharePayload: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

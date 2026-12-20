@@ -23,6 +23,7 @@ import UniformTypeIdentifiers
 /// cancel, and a jetsam cell is an automatic FAIL (EXPERIMENT-01 §4).
 final class RunRecorder {
     let resultsURL: URL
+    private let documentsURL: URL
     private let runsJSONURL: URL
     private let runsCSVURL: URL
     private let markerURL: URL
@@ -30,6 +31,7 @@ final class RunRecorder {
     private let lock = NSLock()
 
     init(documentsURL: URL) {
+        self.documentsURL = documentsURL
         resultsURL = documentsURL.appendingPathComponent("exp01-results")
         runsJSONURL = resultsURL.appendingPathComponent("runs.json")
         runsCSVURL = resultsURL.appendingPathComponent("runs.csv")
@@ -113,6 +115,23 @@ final class RunRecorder {
                 try? data.write(to: cellLogURL)
             }
         }
+    }
+
+    // MARK: - Export
+
+    /// One-tap export: zip the ENTIRE results folder into Documents/
+    /// as draftspike-results-<date>.zip (next to exp01-results/, so a
+    /// later export never zips a previous archive) and return its URL
+    /// + size for the share sheet. Reads only what is on disk, so it
+    /// works from a cold launch before any new run. Throws
+    /// ResultsExportError.noResults when nothing has been recorded
+    /// yet — the UI reports that instead of sharing an empty zip.
+    func exportResultsZip(now: Date = Date()) throws -> (url: URL, bytes: Int64) {
+        let dest = documentsURL.appendingPathComponent(
+            ResultsExporter.archiveName(for: now))
+        let bytes = try ResultsExporter.makeArchive(
+            resultsURL: resultsURL, destinationURL: dest, now: now)
+        return (dest, bytes)
     }
 
     // MARK: - Images

@@ -29,6 +29,15 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # Added 2026-12-20 during the TestFlight ship: a multitasking
+        # iPad app (UIDeviceFamily 1,2) without all four iPad
+        # orientations is rejected 90474 (SessionOne's lesson).
+        # prepare_harness.py stamps the same key into the CI artifact.
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.andrepato.draftspike-harness
