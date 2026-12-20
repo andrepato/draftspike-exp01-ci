@@ -187,6 +187,277 @@ public struct PreviewCadence {
     }
 }
 
+// MARK: - Results export (one-tap zip of the whole results folder)
+//
+// The archive writer is a minimal, dependency-free ZIP (stored
+// entries — the PNGs are already compressed, so deflate would buy
+// almost nothing and would need zlib, which Foundation does not
+// expose portably). It lives here, in the platform-independent core,
+// so the host tests can pin the format and the no-results gate.
+
+public enum ResultsExportError: Error, Equatable {
+    /// Nothing recorded yet — the UI says so instead of sharing
+    /// an empty archive.
+    case noResults
+    case unreadableFile(String)
+    case writeFailed(String)
+}
+
+public enum ResultsExporter {
+
+    // MARK: Naming
+
+    /// draftspike-results-<yyyy-MM-dd>.zip
+    public static func archiveName(for date: Date, timeZone: TimeZone = .current) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = timeZone
+        fmt.dateFormat = "yyyy-MM-dd"
+        return "draftspike-results-\(fmt.string(from: date)).zip"
+    }
+
+    // MARK: Discovery
+
+    /// Every regular file under the results folder, as (path
+    /// relative to the folder, absolute URL), sorted by relative
+    /// path so archives are deterministic.
+    public static func collectFiles(resultsURL: URL) -> [(relativePath: String, url: URL)] {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: resultsURL,
+                                     includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
+        let base = resultsURL.standardizedFileURL.path
+        var out: [(relativePath: String, url: URL)] = []
+        for case let f as URL in en {
+            if ((try? f.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false) {
+                let rel = String(f.standardizedFileURL.path.dropFirst(base.count + 1))
+                out.append((relativePath: rel, url: f))
+            }
+        }
+        return out.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    /// "Results exist" = at least one recorded run in runs.json, or
+    /// at least one PNG on disk. Anything else would produce an
+    /// archive with nothing scoreable in it.
+    public static func hasResults(resultsURL: URL) -> Bool {
+        let runsJSON = resultsURL.appendingPathComponent("runs.json")
+        if let data = try? Data(contentsOf: runsJSON),
+           let records = try? JSONDecoder().decode([RunRecord].self, from: data),
+           !records.isEmpty {
+            return true
+        }
+        return collectFiles(resultsURL: resultsURL).contains { $0.relativePath.hasSuffix(".png") }
+    }
+
+    // MARK: CRC-32 (IEEE polynomial, as used by ZIP)
+
+    private static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
+        var c = UInt32(i)
+        for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }
+        return c
+    }
+
+    public static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in data {
+            crc = crcTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    // MARK: Archive writing
+
+    /// Zip the ENTIRE results folder (stored entries) to
+    /// destinationURL, overwriting any previous archive there.
+    /// Returns the archive's size in bytes. Throws
+    /// ResultsExportError.noResults when there is nothing to share —
+    /// never writes an empty zip.
+    @discardableResult
+    public static func makeArchive(resultsURL: URL, destinationURL: URL,
+                                   now: Date = Date()) throws -> Int64 {
+        guard hasResults(resultsURL: resultsURL) else {
+            throw ResultsExportError.noResults
+        }
+        let files = collectFiles(resultsURL: resultsURL)
+        guard !files.isEmpty, files.count <= Int(UInt16.max) else {
+            throw ResultsExportError.writeFailed("nothing collectable in the results folder")
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw ResultsExportError.writeFailed("cannot create \(destinationURL.lastPathComponent)")
+        }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forWritingTo: destinationURL)
+        } catch {
+            throw ResultsExportError.writeFailed(error.localizedDescription)
+        }
+
+        func u16(_ v: UInt16) -> Data {
+            withUnsafeBytes(of: v.littleEndian) { Data($0) }
+        }
+        func u32(_ v: UInt32) -> Data {
+            withUnsafeBytes(of: v.littleEndian) { Data($0) }
+        }
+
+        var central = Data()
+        var offset: UInt64 = 0
+        do {
+            func append(_ d: Data) throws {
+                do {
+                    try handle.write(contentsOf: d)
+                } catch {
+                    throw ResultsExportError.writeFailed(error.localizedDescription)
+                }
+                offset += UInt64(d.count)
+            }
+            for (rel, url) in files {
+                let data: Data
+                do {
+                    data = try Data(contentsOf: url)
+                } catch {
+                    throw ResultsExportError.unreadableFile(rel)
+                }
+                guard data.count <= Int(UInt32.max), offset <= UInt64(UInt32.max) else {
+                    throw ResultsExportError.writeFailed("archive too large for plain ZIP")
+                }
+                let nameData = Data(rel.utf8)
+                let crc = crc32(data)
+                let modDate = (try? url.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? now
+                let (dosTime, dosDate) = dosDateTime(modDate)
+                let localOffset = UInt32(offset)
+
+                var local = Data()
+                local.append(u32(0x0403_4B50))          // local file header
+                local.append(u16(20))                   // version needed
+                local.append(u16(0x0800))               // UTF-8 names
+                local.append(u16(0))                    // stored
+                local.append(u16(dosTime))
+                local.append(u16(dosDate))
+                local.append(u32(crc))
+                local.append(u32(UInt32(data.count)))  // compressed = stored size
+                local.append(u32(UInt32(data.count)))
+                local.append(u16(UInt16(nameData.count)))
+                local.append(u16(0))                    // extra length
+                local.append(nameData)
+                try append(local)
+                try append(data)
+
+                var cen = Data()
+                cen.append(u32(0x0201_4B50))            // central directory header
+                cen.append(u16(20))                     // version made by
+                cen.append(u16(20))                     // version needed
+                cen.append(u16(0x0800))
+                cen.append(u16(0))
+                cen.append(u16(dosTime))
+                cen.append(u16(dosDate))
+                cen.append(u32(crc))
+                cen.append(u32(UInt32(data.count)))
+                cen.append(u32(UInt32(data.count)))
+                cen.append(u16(UInt16(nameData.count)))
+                cen.append(u16(0))                      // extra length
+                cen.append(u16(0))                      // comment length
+                cen.append(u16(0))                      // disk number
+                cen.append(u16(0))                      // internal attributes
+                cen.append(u32(0))                      // external attributes
+                cen.append(u32(localOffset))
+                cen.append(nameData)
+                central.append(cen)
+            }
+            let cdOffset = offset
+            try append(central)
+            var eocd = Data()
+            eocd.append(u32(0x0605_4B50))               // end of central directory
+            eocd.append(u16(0))
+            eocd.append(u16(0))
+            eocd.append(u16(UInt16(files.count)))
+            eocd.append(u16(UInt16(files.count)))
+            eocd.append(u32(UInt32(central.count)))
+            eocd.append(u32(UInt32(cdOffset)))
+            eocd.append(u16(0))
+            try append(eocd)
+            try? handle.close()
+        } catch let e as ResultsExportError {
+            try? handle.close()
+            try? fm.removeItem(at: destinationURL)
+            throw e
+        } catch {
+            try? handle.close()
+            try? fm.removeItem(at: destinationURL)
+            throw ResultsExportError.writeFailed(error.localizedDescription)
+        }
+        let size = (try? destinationURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
+        return Int64(size)
+    }
+
+    private static func dosDateTime(_ date: Date) -> (time: UInt16, date: UInt16) {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let year = min(max((c.year ?? 1980) - 1980, 0), 127)
+        let t = UInt16(((c.hour ?? 0) << 11) | ((c.minute ?? 0) << 5) | ((c.second ?? 0) / 2))
+        let d = UInt16((year << 9) | ((c.month ?? 1) << 5) | (c.day ?? 1))
+        return (t, d)
+    }
+}
+
+// MARK: - Bundled packages (first-launch install from the app bundle)
+//
+// The TestFlight build ships the candidate packages INSIDE the app
+// bundle (BundledPackages/<CandidateID>/…, injected at prepare time
+// — they are far too big for git), so the device steps are install →
+// run, with no Files copying. On first launch the app copies each
+// bundled candidate folder into Documents/packages/<ID> when that ID
+// is not already there. An existing folder — imported via Files or
+// installed by an earlier launch — is never overwritten, and the
+// import path stays exactly as it was. Foundation-only, like the
+// exporter, so the host tests pin the behaviour.
+
+public enum BundledPackageInstaller {
+
+    /// Candidate IDs present as subfolders of the bundle's
+    /// BundledPackages folder, sorted. Folders that are not known
+    /// candidate IDs are ignored, exactly as package discovery
+    /// ignores them.
+    public static func bundledCandidateIDs(bundledRoot: URL) -> [String] {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(
+            at: bundledRoot, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        return entries.filter {
+            CandidateSpec.named($0.lastPathComponent) != nil
+                && ((try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false)
+        }.map { $0.lastPathComponent }.sorted()
+    }
+
+    /// Copy each bundled candidate folder that is missing from
+    /// packagesRoot. Returns the IDs installed by this call (empty on
+    /// later launches — the copy happens once, on first launch).
+    @discardableResult
+    public static func installBundledPackages(bundledRoot: URL, packagesRoot: URL) -> [String] {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: packagesRoot, withIntermediateDirectories: true)
+        var installed: [String] = []
+        for id in bundledCandidateIDs(bundledRoot: bundledRoot) {
+            let dest = packagesRoot.appendingPathComponent(id)
+            if fm.fileExists(atPath: dest.path) { continue }
+            do {
+                try fm.copyItem(at: bundledRoot.appendingPathComponent(id), to: dest)
+                installed.append(id)
+            } catch {
+                // A failed copy leaves no partial claim: discovery
+                // only accepts complete packages, and the next
+                // launch retries this ID.
+                try? fm.removeItem(at: dest)
+            }
+        }
+        return installed
+    }
+}
+
 // MARK: - Thermal timeline summary
 
 public enum ThermalSummary {

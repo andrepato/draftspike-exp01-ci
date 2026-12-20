@@ -7,8 +7,10 @@ import UIKit
 ///
 /// Packages live in Documents/packages/<CandidateID>/ — a folder of
 /// compiled .mlmodelc components + vocab.json + merges.txt (+ the
-/// TAESDDecoder<px>.mlmodelc if the conversion included it), copied
-/// in via the Files app or the import picker. A cell run loads the
+/// TAESDDecoder<px>.mlmodelc if the conversion included it). They
+/// arrive bundled inside the app (first-launch install from
+/// BundledPackages/, see BundledPackageInstaller) or via the Files
+/// app / import picker. A cell run loads the
 /// pipeline ONCE, then runs the fixed 12 prompts × 3 seeds at the
 /// cell's step count, decoding a TAESD preview from the denoised
 /// latent after every step (throttled by PreviewCadence) inside the
@@ -41,6 +43,7 @@ final class HarnessEngine: ObservableObject {
     @Published var lastPreview: UIImage? = nil
     @Published var lastFinal: UIImage? = nil
     @Published var completedRuns: Int = 0
+    @Published var exportMessage: String = ""
 
     let recorder: RunRecorder
     private var packagesRoot: URL
@@ -54,6 +57,16 @@ final class HarnessEngine: ObservableObject {
         packagesRoot = docs.appendingPathComponent("packages")
         recorder = RunRecorder(documentsURL: docs)
         try? FileManager.default.createDirectory(at: packagesRoot, withIntermediateDirectories: true)
+        // First launch: install any packages bundled inside the app
+        // (BundledPackages/<ID>, injected at signing time) into
+        // Documents/packages — after this, discovery sees them like
+        // any imported package. One-time copy (~1 GB per candidate);
+        // later launches find the folders present and skip it.
+        if let bundledRoot = Bundle.main.resourceURL?
+            .appendingPathComponent("BundledPackages") {
+            BundledPackageInstaller.installBundledPackages(
+                bundledRoot: bundledRoot, packagesRoot: packagesRoot)
+        }
         completedRuns = recorder.loadRecords().count
         refreshPackages()
     }
@@ -108,6 +121,38 @@ final class HarnessEngine: ObservableObject {
             selectedPackageID = name
         } catch {
             statusLine = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Results export
+
+    enum ExportOutcome {
+        case ready(url: URL, bytes: Int64)
+        case noResults
+        case failed(String)
+    }
+
+    /// One-tap results export. Reads only what RunRecorder finds on
+    /// disk, so it works from a cold launch before any new run in
+    /// this session. Every outcome is surfaced by the UI — no silent
+    /// failure, and no empty zip when nothing is recorded yet.
+    func exportResultsZip() -> ExportOutcome {
+        do {
+            let r = try recorder.exportResultsZip()
+            return .ready(url: r.url, bytes: r.bytes)
+        } catch ResultsExportError.noResults {
+            return .noResults
+        } catch let e as ResultsExportError {
+            switch e {
+            case .unreadableFile(let name):
+                return .failed("could not read \(name)")
+            case .writeFailed(let why):
+                return .failed(why)
+            case .noResults:
+                return .noResults
+            }
+        } catch {
+            return .failed(error.localizedDescription)
         }
     }
 

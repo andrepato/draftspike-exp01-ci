@@ -74,5 +74,118 @@ check(row.split(separator: ",", omittingEmptySubsequences: false).count >= 17, "
 check(row.contains("\"a red fox sitting in snow, morning light, photograph\""), "csv escapes prompt with commas")
 check(RunRecord.csvHeader.hasPrefix("candidate,cell,prompt_index"), "csv header")
 
+// Results export: CRC-32 known vectors + archive naming
+check(ResultsExporter.crc32(Data("123456789".utf8)) == 0xCBF43926, "crc32 standard check value")
+check(ResultsExporter.crc32(Data()) == 0, "crc32 empty input")
+let gmt = TimeZone(identifier: "GMT")!
+var gmtCal = Calendar(identifier: .gregorian)
+gmtCal.timeZone = gmt
+let dec20 = gmtCal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12))!
+check(ResultsExporter.archiveName(for: dec20, timeZone: gmt) == "draftspike-results-2026-12-20.zip",
+      "archive name is draftspike-results-<date>.zip")
+
+// Results export: fixture folder -> zip -> parse the archive back
+let fm = FileManager.default
+let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("draftspike-export-test-\(ProcessInfo.processInfo.processIdentifier)")
+let resultsDir = tmpRoot.appendingPathComponent("exp01-results")
+try? fm.removeItem(at: tmpRoot)
+check(!ResultsExporter.hasResults(resultsURL: resultsDir), "no results: folder missing")
+try! fm.createDirectory(at: resultsDir, withIntermediateDirectories: true)
+check(!ResultsExporter.hasResults(resultsURL: resultsDir), "no results: folder empty")
+try! "[]".write(to: resultsDir.appendingPathComponent("runs.json"), atomically: true, encoding: .utf8)
+check(!ResultsExporter.hasResults(resultsURL: resultsDir), "no results: runs.json is an empty array")
+do {
+    _ = try ResultsExporter.makeArchive(resultsURL: resultsDir,
+                                        destinationURL: tmpRoot.appendingPathComponent("out.zip"))
+    check(false, "export with no results throws .noResults")
+} catch ResultsExportError.noResults {
+    check(true, "export with no results throws .noResults")
+} catch {
+    check(false, "export with no results throws .noResults")
+}
+check(!fm.fileExists(atPath: tmpRoot.appendingPathComponent("out.zip").path),
+      "no archive file left behind after .noResults")
+
+// One recorded run + nested per-run PNGs (the shape RunRecorder writes)
+try! JSONEncoder().encode([record]).write(to: resultsDir.appendingPathComponent("runs.json"))
+try! "candidate,cell\n".write(to: resultsDir.appendingPathComponent("runs.csv"),
+                              atomically: true, encoding: .utf8)
+let runDir = resultsDir.appendingPathComponent("A1-4steps/p0-s101")
+try! fm.createDirectory(at: runDir, withIntermediateDirectories: true)
+let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
+try! pngBytes.write(to: runDir.appendingPathComponent("final.png"))
+try! pngBytes.write(to: runDir.appendingPathComponent("preview-0.png"))
+check(ResultsExporter.hasResults(resultsURL: resultsDir), "results detected after one recorded run")
+
+let zipURL = tmpRoot.appendingPathComponent("draftspike-results-test.zip")
+let zipSize = try! ResultsExporter.makeArchive(resultsURL: resultsDir, destinationURL: zipURL)
+let zipData = try! Data(contentsOf: zipURL)
+check(zipSize == Int64(zipData.count), "export returns the archive's byte size")
+check(zipData.starts(with: [0x50, 0x4B, 0x03, 0x04]), "zip starts with a local file header")
+
+// Minimal stored-entry parser: walk the local headers, collect names + payloads
+func le16(_ d: Data, _ o: Int) -> Int { Int(d[o]) | (Int(d[o + 1]) << 8) }
+func le32(_ d: Data, _ o: Int) -> Int {
+    Int(d[o]) | (Int(d[o + 1]) << 8) | (Int(d[o + 2]) << 16) | (Int(d[o + 3]) << 24)
+}
+var zipEntries: [(String, Data)] = []
+var zipOff = 0
+while zipOff + 4 <= zipData.count, le32(zipData, zipOff) == 0x04034B50 {
+    let entrySize = le32(zipData, zipOff + 18)
+    let nameLen = le16(zipData, zipOff + 26)
+    let extraLen = le16(zipData, zipOff + 28)
+    let name = String(decoding: zipData[(zipOff + 30)..<(zipOff + 30 + nameLen)], as: UTF8.self)
+    let start = zipOff + 30 + nameLen + extraLen
+    zipEntries.append((name, zipData[start..<(start + entrySize)]))
+    zipOff = start + entrySize
+}
+check(zipEntries.map { $0.0 } == ["A1-4steps/p0-s101/final.png", "A1-4steps/p0-s101/preview-0.png",
+                                  "runs.csv", "runs.json"],
+      "zip holds the whole results folder, sorted, with relative paths")
+check(zipEntries.first { $0.0 == "A1-4steps/p0-s101/final.png" }?.1 == pngBytes,
+      "stored PNG payload round-trips byte-exact")
+check(le32(zipData, zipData.count - 22) == 0x06054B50,
+      "zip ends with the end-of-central-directory record")
+try? fm.removeItem(at: tmpRoot)
+
+// Bundled packages: first-launch install from the app bundle.
+// Fixture: BundledPackages/{A1,Unet.mlmodelc + marker, ZZ/…} and an
+// empty packages root.
+let bpRoot = tmpRoot.appendingPathComponent("bundled-test")
+let bundledRoot = bpRoot.appendingPathComponent("BundledPackages")
+let pkgRoot = bpRoot.appendingPathComponent("packages")
+try? fm.removeItem(at: bpRoot)
+let bundledA1 = bundledRoot.appendingPathComponent("A1")
+try! fm.createDirectory(at: bundledA1, withIntermediateDirectories: true)
+try! "weights".write(to: bundledA1.appendingPathComponent("Unet.mlmodelc"),
+                     atomically: true, encoding: .utf8)
+let bundledZZ = bundledRoot.appendingPathComponent("ZZ")
+try! fm.createDirectory(at: bundledZZ, withIntermediateDirectories: true)
+try! "junk".write(to: bundledZZ.appendingPathComponent("Unet.mlmodelc"),
+                  atomically: true, encoding: .utf8)
+check(BundledPackageInstaller.bundledCandidateIDs(bundledRoot: bundledRoot) == ["A1"],
+      "bundled scan finds known candidate IDs only")
+check(BundledPackageInstaller.bundledCandidateIDs(bundledRoot: bpRoot.appendingPathComponent("nope")) == [],
+      "bundled scan of a missing folder is empty")
+let installed1 = BundledPackageInstaller.installBundledPackages(bundledRoot: bundledRoot,
+                                                                packagesRoot: pkgRoot)
+check(installed1 == ["A1"], "first launch installs the bundled A1 package")
+check(fm.fileExists(atPath: pkgRoot.appendingPathComponent("A1/Unet.mlmodelc").path),
+      "installed package contents are in Documents/packages/A1")
+check(!fm.fileExists(atPath: pkgRoot.appendingPathComponent("ZZ").path),
+      "non-candidate bundled folder is not installed")
+// Second launch: nothing installed, and an on-device edit survives —
+// the installer must never overwrite an existing package folder.
+try! "device-edit".write(to: pkgRoot.appendingPathComponent("A1/Unet.mlmodelc"),
+                         atomically: true, encoding: .utf8)
+let installed2 = BundledPackageInstaller.installBundledPackages(bundledRoot: bundledRoot,
+                                                                packagesRoot: pkgRoot)
+check(installed2 == [], "second launch installs nothing")
+check((try? String(contentsOf: pkgRoot.appendingPathComponent("A1/Unet.mlmodelc"),
+                   encoding: .utf8)) == "device-edit",
+      "existing package folder is never overwritten")
+try? fm.removeItem(at: bpRoot)
+
 print(failures == 0 ? "ALL HOST TESTS PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)
