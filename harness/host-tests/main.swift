@@ -200,5 +200,80 @@ check(found2.first?.hasTAESD == false,
       "override reports its own contents (no TAESD), not the bundled one's")
 try? fm.removeItem(at: bpRoot)
 
+// Build 4: a log-only results folder exports (crash-during-load
+// evidence). Fresh fixture: ONLY cell-log.txt present.
+let logRoot = tmpRoot.appendingPathComponent("logonly-test")
+let logResults = logRoot.appendingPathComponent("exp01-results")
+try? fm.removeItem(at: logRoot)
+try! fm.createDirectory(at: logResults, withIntermediateDirectories: true)
+check(!ResultsExporter.hasResults(resultsURL: logResults),
+      "log-only: empty folder still has no results")
+try! "".write(to: logResults.appendingPathComponent("cell-log.txt"),
+              atomically: true, encoding: .utf8)
+check(!ResultsExporter.hasResults(resultsURL: logResults),
+      "log-only: an EMPTY cell-log.txt does not count")
+let logText = "[2026-12-21] prewarm start: A1\n[2026-12-21] load marker written\n"
+try! logText.write(to: logResults.appendingPathComponent("cell-log.txt"),
+                   atomically: true, encoding: .utf8)
+check(ResultsExporter.hasResults(resultsURL: logResults),
+      "log-only: a non-empty cell-log.txt alone counts as results (Build 4)")
+let logZipURL = logRoot.appendingPathComponent("logonly.zip")
+let logZipSize = try! ResultsExporter.makeArchive(resultsURL: logResults,
+                                                  destinationURL: logZipURL)
+let logZipData = try! Data(contentsOf: logZipURL)
+check(logZipSize == Int64(logZipData.count) && logZipData.starts(with: [0x50, 0x4B, 0x03, 0x04]),
+      "log-only: archive is written and is a zip")
+check(String(decoding: logZipData, as: UTF8.self).contains("cell-log.txt"),
+      "log-only: archive contains cell-log.txt")
+try? fm.removeItem(at: logRoot)
+
+// Build 4: load-in-progress marker roundtrip + killed-load record.
+let marker = LoadMarker(candidateID: "A1",
+                        startedAt: "2026-12-21T20:00:00Z",
+                        footprintBeforeBytes: 123_456_789)
+let markerData = marker.encoded()
+check(markerData != nil && LoadMarker.decoded(from: markerData!) == marker,
+      "load marker JSON roundtrip")
+check(LoadMarker.decoded(from: Data("not json".utf8)) == nil,
+      "load marker rejects garbage")
+let killedLoad = marker.killedLoadRecord()
+check(killedLoad.runKind == "killed-load" && killedLoad.cellLabel == "LOAD-A1",
+      "killed-load record kind + label")
+check(killedLoad.producedImage == false && killedLoad.ttfpMs == -1
+      && killedLoad.failure.contains("killed during pipeline load"),
+      "killed-load record is an honest failure with the load diagnosis")
+check(killedLoad.peakFootprintBytes == 123_456_789,
+      "killed-load record carries the pre-load footprint")
+
+// Build 4: seeded noise is deterministic and seed-sensitive.
+let noise1 = SeededNoise.bytes(seed: 101, count: 64)
+check(noise1 == SeededNoise.bytes(seed: 101, count: 64) && noise1.count == 64,
+      "seeded noise: same seed, same bytes")
+check(noise1 != SeededNoise.bytes(seed: 202, count: 64),
+      "seeded noise: different seed, different bytes")
+check(SeededNoise.bytes(seed: 0, count: 16) == SeededNoise.bytes(seed: 0, count: 16)
+      && !SeededNoise.bytes(seed: 0, count: 16).allSatisfy { $0 == 0 },
+      "seeded noise: seed 0 is remapped, never a zero frame")
+check(SeededNoise.bytes(seed: 7, count: 0).isEmpty, "seeded noise: zero count")
+
+// Build 4: progressive sharpness — noise frame blurred most, every
+// step strictly sharper, final preview still above 0 (the VAE final
+// lands at 0 in the UI).
+var lastBlur = Double.greatestFiniteMagnitude
+var monotonic = true
+for step in 0...4 {
+    let r = ProgressiveSharpness.blurRadius(step: step, totalSteps: 4)
+    if !(r < lastBlur) { monotonic = false }
+    lastBlur = r
+}
+check(monotonic, "sharpness: blur strictly decreases step by step")
+check(ProgressiveSharpness.blurRadius(step: 0, totalSteps: 4) == ProgressiveSharpness.maxBlur,
+      "sharpness: step 0 (noise) is max blur")
+check(ProgressiveSharpness.blurRadius(step: 4, totalSteps: 4) > 0,
+      "sharpness: last preview still blurred (final VAE image pops to 0)")
+check(ProgressiveSharpness.blurRadius(step: 99, totalSteps: 4)
+      == ProgressiveSharpness.blurRadius(step: 4, totalSteps: 4),
+      "sharpness: out-of-range step clamps")
+
 print(failures == 0 ? "ALL HOST TESTS PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

@@ -27,8 +27,15 @@ final class RunRecorder {
     private let runsJSONURL: URL
     private let runsCSVURL: URL
     private let markerURL: URL
+    private let loadMarkerURL: URL
     private let cellLogURL: URL
     private let lock = NSLock()
+
+    /// Set during init when a leftover load-in-progress marker was
+    /// recovered: the previous process died inside loadResources().
+    /// HarnessEngine reads this and does NOT auto-retry the pre-warm
+    /// (no crash loop) — it shows the failure + a manual Retry.
+    private(set) var recoveredLoadMarker: LoadMarker?
 
     init(documentsURL: URL) {
         self.documentsURL = documentsURL
@@ -36,9 +43,46 @@ final class RunRecorder {
         runsJSONURL = resultsURL.appendingPathComponent("runs.json")
         runsCSVURL = resultsURL.appendingPathComponent("runs.csv")
         markerURL = resultsURL.appendingPathComponent("current-run.json")
+        loadMarkerURL = resultsURL.appendingPathComponent("load-in-progress.json")
         cellLogURL = resultsURL.appendingPathComponent("cell-log.txt")
         try? FileManager.default.createDirectory(at: resultsURL, withIntermediateDirectories: true)
+        recoverKilledLoadIfNeeded()
         recoverKilledRunIfNeeded()
+    }
+
+    // MARK: - Load marker (Build 4: crash-during-load evidence)
+
+    /// Write + flush the load-in-progress marker BEFORE
+    /// loadResources() is called. Uses a synchronous atomic write so
+    /// the marker is on disk even if the process is jetsammed
+    /// seconds later.
+    func markLoadStarted(_ marker: LoadMarker) {
+        lock.lock(); defer { lock.unlock() }
+        if let data = marker.encoded() {
+            try? data.write(to: loadMarkerURL, options: .atomic)
+            // Flush the containing directory entry as far as the
+            // platform allows: the atomic write already fsyncs via
+            // FileManager on Darwin in practice; log it too so the
+            // cell log (separately appended) corroborates.
+            logCellLocked("load marker written: candidate \(marker.candidateID), "
+                + "footprint before \(marker.footprintBeforeBytes) bytes")
+        }
+    }
+
+    func clearLoadMarker() {
+        lock.lock(); defer { lock.unlock() }
+        try? FileManager.default.removeItem(at: loadMarkerURL)
+    }
+
+    private func recoverKilledLoadIfNeeded() {
+        guard let data = try? Data(contentsOf: loadMarkerURL),
+              let marker = LoadMarker.decoded(from: data) else { return }
+        recoveredLoadMarker = marker
+        appendRecord(marker.killedLoadRecord())
+        try? FileManager.default.removeItem(at: loadMarkerURL)
+        logCell("recovered killed load: candidate \(marker.candidateID) "
+            + "load started \(marker.startedAt) never finished — "
+            + "pre-warm will NOT auto-retry (manual Retry only)")
     }
 
     // MARK: - Marker / killed-run recovery
@@ -103,12 +147,18 @@ final class RunRecorder {
 
     func logCell(_ line: String) {
         lock.lock(); defer { lock.unlock() }
+        logCellLocked(line)
+    }
+
+    /// Append to cell-log.txt; caller must already hold `lock`.
+    private func logCellLocked(_ line: String) {
         let stamped = "[\(ISO8601DateFormatter().string(from: Date()))] \(line)\n"
         if let data = stamped.data(using: .utf8) {
             if FileManager.default.fileExists(atPath: cellLogURL.path) {
                 if let handle = try? FileHandle(forWritingTo: cellLogURL) {
                     _ = try? handle.seekToEnd()
                     try? handle.write(contentsOf: data)
+                    try? handle.synchronize()
                     try? handle.close()
                 }
             } else {

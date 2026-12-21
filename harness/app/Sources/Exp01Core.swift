@@ -237,8 +237,10 @@ public enum ResultsExporter {
     }
 
     /// "Results exist" = at least one recorded run in runs.json, or
-    /// at least one PNG on disk. Anything else would produce an
-    /// archive with nothing scoreable in it.
+    /// at least one PNG on disk, or a non-empty cell-log.txt.
+    /// Build 4: the log counts on its own — a crash during pipeline
+    /// load (Build 3's failure mode) writes ONLY the log, and
+    /// refusing to export it left André with zero evidence.
     public static func hasResults(resultsURL: URL) -> Bool {
         let runsJSON = resultsURL.appendingPathComponent("runs.json")
         if let data = try? Data(contentsOf: runsJSON),
@@ -246,7 +248,15 @@ public enum ResultsExporter {
            !records.isEmpty {
             return true
         }
-        return collectFiles(resultsURL: resultsURL).contains { $0.relativePath.hasSuffix(".png") }
+        if collectFiles(resultsURL: resultsURL).contains(where: { $0.relativePath.hasSuffix(".png") }) {
+            return true
+        }
+        let logURL = resultsURL.appendingPathComponent("cell-log.txt")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? NSNumber, size.intValue > 0 {
+            return true
+        }
+        return false
     }
 
     // MARK: CRC-32 (IEEE polynomial, as used by ZIP)
@@ -480,6 +490,98 @@ public enum PackageDiscovery {
                                hasTAESD: taesd, isBundled: isBundled))
         }
         return found
+    }
+}
+
+// MARK: - Load-in-progress marker (Build 4)
+//
+// Build 3's crash left no evidence: the killed-run marker is only
+// written after a run starts, but the crash happened during
+// pipeline loadResources(), before any run. Build 4 writes this
+// marker (and flushes it) BEFORE loadResources() and clears it
+// after success. A leftover marker at launch = the process died
+// during load (jetsam during ANE compile is the prime suspect) —
+// recovered as a "killed-load" record, and pre-warm is NOT
+// auto-retried, so a load jetsam cannot crash-loop the app.
+// Foundation-only here so the host tests pin the schema; the file
+// handling lives in RunRecorder.
+
+public struct LoadMarker: Codable, Equatable {
+    public var candidateID: String
+    /// ISO-8601 timestamp of load start.
+    public var startedAt: String
+    /// phys_footprint sampled immediately before load, bytes.
+    /// -1 = unavailable.
+    public var footprintBeforeBytes: Int64
+
+    public init(candidateID: String, startedAt: String, footprintBeforeBytes: Int64) {
+        self.candidateID = candidateID
+        self.startedAt = startedAt
+        self.footprintBeforeBytes = footprintBeforeBytes
+    }
+
+    public func encoded() -> Data? { try? JSONEncoder().encode(self) }
+
+    public static func decoded(from data: Data) -> LoadMarker? {
+        try? JSONDecoder().decode(LoadMarker.self, from: data)
+    }
+
+    /// The record appended when a leftover marker is recovered.
+    public func killedLoadRecord() -> RunRecord {
+        RunRecord(
+            candidateID: candidateID, cellLabel: "LOAD-\(candidateID)",
+            promptIndex: -1, prompt: "", seed: 0, steps: 0,
+            runKind: "killed-load", ttfpMs: -1, stepTimesMs: [],
+            taesdDecodeTimesMs: [], previewsDecoded: 0, finalDecodeMs: 0,
+            totalMs: 0, peakFootprintBytes: footprintBeforeBytes,
+            thermalSummary: "", producedImage: false,
+            failure: "killed during pipeline load (load-in-progress marker "
+                + "left at relaunch; jetsam during loadResources/ANE compile "
+                + "suspected) — candidate \(candidateID) load started \(startedAt), "
+                + "footprint before load \(footprintBeforeBytes) bytes")
+    }
+}
+
+// MARK: - Seeded noise + progressive sharpness (Build 4 demo)
+//
+// The frontier zero-wait experience (Grok Imagine / Draw Things):
+// the instant Generate is tapped, the canvas shows SOMETHING — a
+// seeded-noise frame — which then sharpens step by step into the
+// final image. The noise bytes are a pure function of the run's
+// seed (xorshift32), so the frame André sees first is reproducible
+// from the recorded seed; the blur schedule is a pure function of
+// (step, totalSteps) so the noise → defined progression is pinned.
+
+public enum SeededNoise {
+    /// Deterministic pseudo-random bytes (xorshift32). Same seed →
+    /// same bytes, on every platform, forever.
+    public static func bytes(seed: UInt32, count: Int) -> [UInt8] {
+        guard count > 0 else { return [] }
+        var state: UInt32 = seed == 0 ? 0x9E3779B9 : seed
+        var out: [UInt8] = []
+        out.reserveCapacity(count)
+        while out.count < count {
+            state ^= state << 13
+            state ^= state >> 17
+            state ^= state << 5
+            out.append(UInt8(truncatingIfNeeded: state >> 24))
+            out.append(UInt8(truncatingIfNeeded: state >> 16))
+            out.append(UInt8(truncatingIfNeeded: state >> 8))
+            out.append(UInt8(truncatingIfNeeded: state))
+        }
+        return Array(out.prefix(count))
+    }
+}
+
+public enum ProgressiveSharpness {
+    /// Blur radius for the canvas display. Step 0 is the raw noise
+    /// frame (max blur); each TAESD preview step cuts it; the final
+    /// VAE image is shown at 0 (handled by the caller).
+    public static let maxBlur: Double = 16
+    public static func blurRadius(step: Int, totalSteps: Int) -> Double {
+        guard totalSteps > 0 else { return 0 }
+        let clamped = min(max(step, 0), totalSteps)
+        return maxBlur * Double(totalSteps - clamped + 1) / Double(totalSteps + 1)
     }
 }
 

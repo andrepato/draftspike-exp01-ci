@@ -2,10 +2,18 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Experiment 01 harness UI — deliberately minimal: pick a package,
-/// pick a step count (the cell), run the fixed 36-run cell, watch the
-/// live TAESD preview, then export the whole results folder as one
-/// zip from the share sheet.
+/// DraftSpike Build 4 UI.
+///
+/// PRIMARY: the zero-wait demo — André's frontier experience
+/// (Grok Imagine / Draw Things). A prompt field + Generate; on tap
+/// the canvas instantly shows a seeded-noise shimmer frame, then
+/// each diffusion step's TAESD preview crossfades in progressively
+/// sharper (noise → defined → final VAE image), with step + elapsed
+/// ticking live. Never a blank canvas, never a spinner-only wait.
+///
+/// The pipeline pre-warms in the background at launch (Warm-up
+/// section: stage + elapsed + Retry if a load was killed), and the
+/// Exp01 36-run measurement cell remains as a secondary section.
 struct ContentView: View {
     @StateObject private var engine = HarnessEngine()
     @State private var importing = false
@@ -14,6 +22,46 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Live demo — zero wait") {
+                    TextField("Describe the image…", text: $engine.demoPrompt, axis: .vertical)
+                        .lineLimit(1...3)
+                        .disabled(engine.isDemoRunning)
+                    Picker("Steps", selection: $engine.demoSteps) {
+                        ForEach(engine.selectedSpec?.stepOptions ?? [4], id: \.self) { n in
+                            Text("\(n) steps").tag(n)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Button("Generate") { engine.runDemo() }
+                        .font(.headline)
+                        .disabled(engine.isBusy || engine.selectedPackage == nil)
+                    demoCanvas
+                    if !engine.demoCaption.isEmpty || engine.isDemoRunning {
+                        HStack {
+                            Text(engine.demoCaption)
+                            Spacer()
+                            if engine.isDemoRunning {
+                                Text(engine.demoElapsedText).monospaced()
+                            }
+                        }
+                        .font(.footnote)
+                    }
+                }
+
+                Section("Warm-up (pipeline pre-loads at launch)") {
+                    LabeledContent("Stage", value: engine.warmStage)
+                    if engine.isLoadingPipeline {
+                        LabeledContent("Elapsed", value: engine.warmElapsedText)
+                        ProgressView()
+                    }
+                    if let failure = engine.warmFailure {
+                        Text(failure).font(.footnote).foregroundStyle(.red)
+                        Button("Retry load") { engine.retryPrewarm() }
+                    }
+                    Text("The model loads once, in the background, when the app opens — with the system progress popup (BGContinued) if you leave the app. Generate never waits for a load: if warm-up is still running, the shimmer frame appears instantly and generation starts the moment the model is warm.")
+                        .font(.footnote)
+                }
+
                 Section("Package") {
                     if engine.packages.isEmpty {
                         Text("No complete package found. Bundled candidates load from inside the app; alternatively import a candidate folder (A1, A2, A3, B1, B2 or C1) below.")
@@ -25,9 +73,7 @@ struct ContentView: View {
                             }
                         }
                         .onChange(of: engine.selectedPackageID) { _, _ in
-                            if let spec = engine.selectedSpec {
-                                engine.selectedSteps = spec.stepOptions.last ?? 4
-                            }
+                            engine.packageSelectionChanged()
                         }
                         if let pkg = engine.selectedPackage {
                             LabeledContent("Source", value: pkg.isBundled ? "bundled in app" : "imported")
@@ -37,10 +83,10 @@ struct ContentView: View {
                         }
                     }
                     Button("Import package folder…") { importing = true }
-                        .disabled(engine.isRunning)
+                        .disabled(engine.isBusy)
                 }
 
-                Section("Cell (candidate × steps = 36 runs)") {
+                Section("Exp01 cell (candidate × steps = 36 runs)") {
                     if let spec = engine.selectedSpec {
                         Picker("Steps", selection: $engine.selectedSteps) {
                             ForEach(spec.stepOptions, id: \.self) { n in
@@ -53,7 +99,7 @@ struct ContentView: View {
                         Button("Cancel cell", role: .destructive) { engine.cancelCell() }
                     } else {
                         Button("Run cell") { engine.runCell() }
-                            .disabled(engine.selectedPackage == nil)
+                            .disabled(engine.isBusy || engine.selectedPackage == nil)
                     }
                     if !engine.progressText.isEmpty {
                         Text(engine.progressText).font(.footnote).monospaced()
@@ -64,7 +110,7 @@ struct ContentView: View {
                     LabeledContent("Runs recorded", value: "\(engine.completedRuns)")
                 }
 
-                Section("Live preview (TAESD, per step)") {
+                Section("Cell live preview (TAESD, per step)") {
                     if let img = engine.lastPreview {
                         Image(uiImage: img)
                             .resizable().scaledToFit()
@@ -83,10 +129,10 @@ struct ContentView: View {
                 }
 
                 Section("Results") {
-                    Text("Everything under Documents/exp01-results/ — runs.csv, runs.json and every run's PNGs — in one zip, ready to AirDrop or drop into chat for scoring.")
+                    Text("Everything under Documents/exp01-results/ — runs.csv, runs.json, cell-log.txt and every run's PNGs — in one zip, ready to AirDrop or drop into chat for scoring. Since Build 4 the log alone also exports: a crash during load leaves a log, and that log is the evidence.")
                         .font(.footnote)
                     Button("Export results (.zip)") { runExport() }
-                        .disabled(engine.isRunning)
+                        .disabled(engine.isBusy)
                     if !engine.exportMessage.isEmpty {
                         Text(engine.exportMessage).font(.footnote)
                     }
@@ -107,6 +153,38 @@ struct ContentView: View {
         }
     }
 
+    /// The demo canvas: current frame (noise → previews → final)
+    /// with the progressive blur, a crossfade on every new frame,
+    /// and an animated shimmer sweep while forming. Before the
+    /// first Generate it shows a hint — after a tap it is NEVER
+    /// blank.
+    private var demoCanvas: some View {
+        ZStack {
+            if let img = engine.demoCanvas {
+                Image(uiImage: img)
+                    .resizable().scaledToFit()
+                    .blur(radius: engine.demoBlur)
+                    .id(engine.demoFrameID)
+                    .transition(.opacity)
+                if engine.demoShimmer {
+                    ShimmerSweep()
+                }
+            } else {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(.quaternary)
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay {
+                        Text("Tap Generate — the image starts forming instantly, from noise.")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                            .padding()
+                    }
+            }
+        }
+        .animation(.easeInOut(duration: 0.3), value: engine.demoFrameID)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
     /// Export reads the results folder from disk, so it works from a
     /// cold launch before any new run. Every outcome lands in
     /// exportMessage — created (with the archive's size), no results
@@ -117,10 +195,31 @@ struct ContentView: View {
             engine.exportMessage = "Created \(url.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)))."
             sharePayload = SharePayload(url: url)
         case .noResults:
-            engine.exportMessage = "No results yet — run a cell first, then export. Nothing was zipped."
+            engine.exportMessage = "No results yet — nothing recorded or logged yet. Nothing was zipped."
         case .failed(let message):
             engine.exportMessage = "Export failed: \(message)"
         }
+    }
+}
+
+/// Animated light sweep over the forming image — the "shim" that
+/// makes the first frame read as alive while it is still noise.
+private struct ShimmerSweep: View {
+    @State private var phase: CGFloat = -1
+    var body: some View {
+        GeometryReader { geo in
+            LinearGradient(
+                colors: [.clear, .white.opacity(0.28), .clear],
+                startPoint: .leading, endPoint: .trailing)
+                .frame(width: geo.size.width * 0.6)
+                .offset(x: phase * geo.size.width * 1.6)
+                .onAppear {
+                    withAnimation(.linear(duration: 1.4).repeatForever(autoreverses: false)) {
+                        phase = 1
+                    }
+                }
+        }
+        .allowsHitTesting(false)
     }
 }
 

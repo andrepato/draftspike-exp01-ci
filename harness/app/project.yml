@@ -24,6 +24,15 @@ targets:
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"
         ITSAppUsesNonExemptEncryption: false
+        # Build 4: BGContinuedProcessingTask (André's "BCBackground"
+        # system progress popup) for the pipeline pre-warm and for
+        # demo generations. Wildcard suffixes match the per-submit
+        # unique identifiers in ContinuedProcessing.swift.
+        UIBackgroundModes:
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.andrepato.draftspike-harness.load.*
+          - com.andrepato.draftspike-harness.generate.*
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
