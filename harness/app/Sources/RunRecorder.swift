@@ -35,7 +35,18 @@ final class RunRecorder {
     /// recovered: the previous process died inside loadResources().
     /// HarnessEngine reads this and does NOT auto-retry the pre-warm
     /// (no crash loop) — it shows the failure + a manual Retry.
+    /// Build 7: a marker with phase "ane" is treated differently
+    /// (the app was already generating on GPU; only the warm is
+    /// paused for one launch) — see HarnessEngine.init.
     private(set) var recoveredLoadMarker: LoadMarker?
+
+    /// Build 7: true when this launch is a genuine first launch —
+    /// the results store held nothing and no marker existed when
+    /// the app started (fresh install). Evaluated in init BEFORE
+    /// the recovery appends below write anything, so a delete +
+    /// reinstall produces a provably cold LOAD record and an
+    /// update launch never does. Feeds RunRecord.loadCold.
+    let isColdLaunch: Bool
 
     init(documentsURL: URL) {
         self.documentsURL = documentsURL
@@ -46,6 +57,11 @@ final class RunRecorder {
         loadMarkerURL = resultsURL.appendingPathComponent("load-in-progress.json")
         cellLogURL = resultsURL.appendingPathComponent("cell-log.txt")
         try? FileManager.default.createDirectory(at: resultsURL, withIntermediateDirectories: true)
+        let priorMarker = FileManager.default.fileExists(atPath: loadMarkerURL.path)
+            || FileManager.default.fileExists(atPath: markerURL.path)
+        isColdLaunch = ColdLaunch.isCold(
+            priorResultsExist: ResultsExporter.hasResults(resultsURL: resultsURL),
+            priorMarkerExisted: priorMarker)
         recoverKilledLoadIfNeeded()
         recoverKilledRunIfNeeded()
     }
@@ -167,21 +183,21 @@ final class RunRecorder {
         }
     }
 
-    // MARK: - Export
+    // MARK: - Export (Build 7: per-file shares, no zip)
 
-    /// One-tap export: zip the ENTIRE results folder into Documents/
-    /// as draftspike-results-<date>.zip (next to exp01-results/, so a
-    /// later export never zips a previous archive) and return its URL
-    /// + size for the share sheet. Reads only what is on disk, so it
-    /// works from a cold launch before any new run. Throws
-    /// ResultsExportError.noResults when nothing has been recorded
-    /// yet — the UI reports that instead of sharing an empty zip.
-    func exportResultsZip(now: Date = Date()) throws -> (url: URL, bytes: Int64) {
-        let dest = documentsURL.appendingPathComponent(
-            ResultsExporter.archiveName(for: now))
-        let bytes = try ResultsExporter.makeArchive(
-            resultsURL: resultsURL, destinationURL: dest, now: now)
-        return (dest, bytes)
+    /// One results file to share, in place: runs.csv or
+    /// cell-log.txt at its stable path under the results folder.
+    /// The share sheet reads the file at share time (runs.csv is
+    /// rewritten atomically per append, so a share always picks up
+    /// a complete file). Returns nil when the file is missing or
+    /// empty — the UI says exactly that instead of presenting an
+    /// empty share. Reads only what is on disk, so both shares work
+    /// from a cold launch before any new run in this session.
+    /// (Builds 1–6 zipped the whole folder here; André rejected
+    /// the zip — the PNGs blew past the chat upload limit — so the
+    /// zip path is gone entirely, not just hidden.)
+    func resultsFile(_ file: ResultsFile) -> (url: URL, bytes: Int64)? {
+        ResultsFiles.availableFile(resultsURL: resultsURL, file)
     }
 
     // MARK: - Images

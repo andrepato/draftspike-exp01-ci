@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// DraftSpike Build 4 UI.
+/// DraftSpike Build 7 UI (bridge warm-up narration + per-file
+/// result shares; the zip export is gone).
 ///
 /// PRIMARY: the zero-wait demo — André's frontier experience
 /// (Grok Imagine / Draw Things). A prompt field + Generate; on tap
@@ -58,7 +59,7 @@ struct ContentView: View {
                         Text(failure).font(.footnote).foregroundStyle(.red)
                         Button("Retry load") { engine.retryPrewarm() }
                     }
-                    Text("The model loads once, in the background, when the app opens — with the system progress popup (BGContinued) if you leave the app. Generate never waits for a load: if warm-up is still running, the shimmer frame appears instantly and generation starts the moment the model is warm.")
+                    Text("Build 7 bridge: the model first loads on the GPU (seconds, even on a cold install) so generation starts fast; the faster ANE pipeline then warms in the background and takes over. Generate never fails for a load: if warm-up is still running, the shimmer frame appears instantly and generation starts the moment a pipeline is ready.")
                         .font(.footnote)
                 }
 
@@ -129,9 +130,11 @@ struct ContentView: View {
                 }
 
                 Section("Results") {
-                    Text("Everything under Documents/exp01-results/ — runs.csv, runs.json, cell-log.txt and every run's PNGs — in one zip, ready to AirDrop or drop into chat for scoring. Since Build 4 the log alone also exports: a crash during load leaves a log, and that log is the evidence.")
+                    Text("The two text artifacts, shared one at a time — each is a few KB and drops straight into chat. (Build 7 removed the old zip export: the PNGs bloated it past the upload limit.) A crash during load still leaves the log, and the log is the evidence — it shares on its own.")
                         .font(.footnote)
-                    Button("Export results (.zip)") { runExport() }
+                    Button("Share runs.csv") { runFileExport(.runsCSV) }
+                        .disabled(engine.isBusy)
+                    Button("Share cell-log.txt") { runFileExport(.cellLog) }
                         .disabled(engine.isBusy)
                     if !engine.exportMessage.isEmpty {
                         Text(engine.exportMessage).font(.footnote)
@@ -185,19 +188,17 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    /// Export reads the results folder from disk, so it works from a
-    /// cold launch before any new run. Every outcome lands in
-    /// exportMessage — created (with the archive's size), no results
-    /// yet, or the failure — never silence.
-    private func runExport() {
-        switch engine.exportResultsZip() {
+    /// Per-file export reads the results folder from disk, so it
+    /// works from a cold launch before any new run. Every outcome
+    /// lands in exportMessage — sharing (with the file's size) or
+    /// the exact reason there is nothing to share — never silence.
+    private func runFileExport(_ file: ResultsFile) {
+        switch engine.exportResultsFile(file) {
         case .ready(let url, let bytes):
-            engine.exportMessage = "Created \(url.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)))."
+            engine.exportMessage = "Sharing \(url.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)))…"
             sharePayload = SharePayload(url: url)
-        case .noResults:
-            engine.exportMessage = "No results yet — nothing recorded or logged yet. Nothing was zipped."
-        case .failed(let message):
-            engine.exportMessage = "Export failed: \(message)"
+        case .unavailable(let message):
+            engine.exportMessage = message
         }
     }
 }

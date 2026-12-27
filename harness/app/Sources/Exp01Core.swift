@@ -131,6 +131,21 @@ public struct RunRecord: Codable, Equatable {
     /// Per-component load durations, "TextEncoder=…;UNet=…;…", ms,
     /// in LoadPlan order (LoadTimingBook.formatted()).
     public var loadComponentMs: String = ""
+    /// Build 7: the GPU-first bridge. Milliseconds from load start
+    /// (load marker written) until the GPU pipeline's stage 1
+    /// (text encoder + UNet) and the TAESD decoder had landed and
+    /// the pipeline was stored ready-to-generate — the figure
+    /// André's "generating within 20 s of a cold install" goal is
+    /// judged on. -1 on records that are not bridge loads, and on
+    /// a bridge load whose GPU stage never landed. The ANE stage
+    /// fields above describe the FINAL resident (ANE) pipeline's
+    /// staged load, which follows in the background.
+    public var loadGpuReadyMs: Double = -1
+    /// Build 7: true when this load ran on a genuine first launch
+    /// — no prior runs/store existed when the app started (fresh
+    /// install). A delete + reinstall test produces a provably
+    /// cold row; an update launch never does.
+    public var loadCold: Bool = false
 
     // Explicit memberwise initializer (parameter order = property
     // order, as every call site already uses). It must be written
@@ -145,7 +160,8 @@ public struct RunRecord: Codable, Equatable {
                 thermalSummary: String, producedImage: Bool,
                 failure: String,
                 loadStage1Ms: Double = -1, loadStage2Ms: Double = -1,
-                loadComponentMs: String = "") {
+                loadComponentMs: String = "",
+                loadGpuReadyMs: Double = -1, loadCold: Bool = false) {
         self.candidateID = candidateID
         self.cellLabel = cellLabel
         self.promptIndex = promptIndex
@@ -166,11 +182,14 @@ public struct RunRecord: Codable, Equatable {
         self.loadStage1Ms = loadStage1Ms
         self.loadStage2Ms = loadStage2Ms
         self.loadComponentMs = loadComponentMs
+        self.loadGpuReadyMs = loadGpuReadyMs
+        self.loadCold = loadCold
     }
 
     // Backward-compatible decoding: runs.json written by Builds
-    // 1–5 has no loadStage*/loadComponentMs keys. The synthesized
-    // decoder would fail the WHOLE file on the missing keys and
+    // 1–5 has no loadStage*/loadComponentMs keys, and Build 6's
+    // has no loadGpuReadyMs/loadCold. The synthesized decoder
+    // would fail the WHOLE file on the missing keys and
     // RunRecorder would silently drop every prior record, so the
     // new keys decode as their defaults when absent. (encode(to:)
     // stays synthesized — it writes all keys, new ones included.)
@@ -179,7 +198,8 @@ public struct RunRecord: Codable, Equatable {
              runKind, ttfpMs, stepTimesMs, taesdDecodeTimesMs,
              previewsDecoded, finalDecodeMs, totalMs,
              peakFootprintBytes, thermalSummary, producedImage,
-             failure, loadStage1Ms, loadStage2Ms, loadComponentMs
+             failure, loadStage1Ms, loadStage2Ms, loadComponentMs,
+             loadGpuReadyMs, loadCold
     }
 
     public init(from decoder: Decoder) throws {
@@ -204,6 +224,8 @@ public struct RunRecord: Codable, Equatable {
         loadStage1Ms = try c.decodeIfPresent(Double.self, forKey: .loadStage1Ms) ?? -1
         loadStage2Ms = try c.decodeIfPresent(Double.self, forKey: .loadStage2Ms) ?? -1
         loadComponentMs = try c.decodeIfPresent(String.self, forKey: .loadComponentMs) ?? ""
+        loadGpuReadyMs = try c.decodeIfPresent(Double.self, forKey: .loadGpuReadyMs) ?? -1
+        loadCold = try c.decodeIfPresent(Bool.self, forKey: .loadCold) ?? false
     }
 
     public static let csvHeader = [
@@ -214,6 +236,8 @@ public struct RunRecord: Codable, Equatable {
         // Build 6: appended at the END — the 17 Build 1–5 columns
         // keep their positions, so old readers/parsers are unaffected.
         "load_stage1_ms", "load_stage2_ms", "load_components_ms",
+        // Build 7: appended after Build 6's — same rule.
+        "load_gpu_ready_ms", "load_cold",
     ].joined(separator: ",")
 
     public func csvRow() -> String {
@@ -238,6 +262,8 @@ public struct RunRecord: Codable, Equatable {
             String(format: "%.1f", loadStage1Ms),
             String(format: "%.1f", loadStage2Ms),
             esc(loadComponentMs),
+            String(format: "%.1f", loadGpuReadyMs),
+            loadCold ? "1" : "0",
         ].joined(separator: ",")
     }
 }
@@ -279,34 +305,20 @@ public struct PreviewCadence {
     }
 }
 
-// MARK: - Results export (one-tap zip of the whole results folder)
+// MARK: - Results export (Build 7: per-file shares, NO zip)
 //
-// The archive writer is a minimal, dependency-free ZIP (stored
-// entries — the PNGs are already compressed, so deflate would buy
-// almost nothing and would need zlib, which Foundation does not
-// expose portably). It lives here, in the platform-independent core,
-// so the host tests can pin the format and the no-results gate.
-
-public enum ResultsExportError: Error, Equatable {
-    /// Nothing recorded yet — the UI says so instead of sharing
-    /// an empty archive.
-    case noResults
-    case unreadableFile(String)
-    case writeFailed(String)
-}
+// Builds 1–6 exported the whole results folder as one zip. André
+// rejected that (2026-12-27): the generated PNGs bloat the archive
+// past the 25 MB chat upload limit, and he had to unzip it in
+// Files and pick the files out by hand. Build 7 removes the zip
+// entirely — the UI shares the two text artifacts INDIVIDUALLY:
+// runs.csv and cell-log.txt, each a few KB, directly uploadable.
+// What remains here is the results-existence gate (also used for
+// cold-launch detection) and the per-file availability check the
+// share buttons consult, so a tap on an empty file produces an
+// honest message instead of a share sheet with nothing in it.
 
 public enum ResultsExporter {
-
-    // MARK: Naming
-
-    /// draftspike-results-<yyyy-MM-dd>.zip
-    public static func archiveName(for date: Date, timeZone: TimeZone = .current) -> String {
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.timeZone = timeZone
-        fmt.dateFormat = "yyyy-MM-dd"
-        return "draftspike-results-\(fmt.string(from: date)).zip"
-    }
 
     // MARK: Discovery
 
@@ -350,160 +362,65 @@ public enum ResultsExporter {
         }
         return false
     }
+}
 
-    // MARK: CRC-32 (IEEE polynomial, as used by ZIP)
+// MARK: - Per-file export (Build 7)
+//
+// The two artifacts André actually sends back, shared one at a
+// time from the Results section. The files live at fixed names
+// under the results folder and are shared in place (the share
+// sheet reads them at share time; runs.csv is rewritten atomically
+// per append, so a share always picks up a complete file).
 
-    private static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
-        var c = UInt32(i)
-        for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }
-        return c
+public enum ResultsFile: String, CaseIterable, Equatable {
+    case runsCSV
+    case cellLog
+
+    /// On-disk name under the results folder.
+    public var fileName: String {
+        switch self {
+        case .runsCSV: return "runs.csv"
+        case .cellLog: return "cell-log.txt"
+        }
     }
 
-    public static func crc32(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
-        for b in data {
-            crc = crcTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8)
+    /// Button/label wording.
+    public var displayName: String {
+        switch self {
+        case .runsCSV: return "runs.csv"
+        case .cellLog: return "cell-log.txt"
         }
-        return crc ^ 0xFFFF_FFFF
     }
+}
 
-    // MARK: Archive writing
-
-    /// Zip the ENTIRE results folder (stored entries) to
-    /// destinationURL, overwriting any previous archive there.
-    /// Returns the archive's size in bytes. Throws
-    /// ResultsExportError.noResults when there is nothing to share —
-    /// never writes an empty zip.
-    @discardableResult
-    public static func makeArchive(resultsURL: URL, destinationURL: URL,
-                                   now: Date = Date()) throws -> Int64 {
-        guard hasResults(resultsURL: resultsURL) else {
-            throw ResultsExportError.noResults
-        }
-        let files = collectFiles(resultsURL: resultsURL)
-        guard !files.isEmpty, files.count <= Int(UInt16.max) else {
-            throw ResultsExportError.writeFailed("nothing collectable in the results folder")
-        }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try? fm.removeItem(at: destinationURL)
-        }
-        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
-            throw ResultsExportError.writeFailed("cannot create \(destinationURL.lastPathComponent)")
-        }
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forWritingTo: destinationURL)
-        } catch {
-            throw ResultsExportError.writeFailed(error.localizedDescription)
-        }
-
-        func u16(_ v: UInt16) -> Data {
-            withUnsafeBytes(of: v.littleEndian) { Data($0) }
-        }
-        func u32(_ v: UInt32) -> Data {
-            withUnsafeBytes(of: v.littleEndian) { Data($0) }
-        }
-
-        var central = Data()
-        var offset: UInt64 = 0
-        do {
-            func append(_ d: Data) throws {
-                do {
-                    try handle.write(contentsOf: d)
-                } catch {
-                    throw ResultsExportError.writeFailed(error.localizedDescription)
-                }
-                offset += UInt64(d.count)
-            }
-            for (rel, url) in files {
-                let data: Data
-                do {
-                    data = try Data(contentsOf: url)
-                } catch {
-                    throw ResultsExportError.unreadableFile(rel)
-                }
-                guard data.count <= Int(UInt32.max), offset <= UInt64(UInt32.max) else {
-                    throw ResultsExportError.writeFailed("archive too large for plain ZIP")
-                }
-                let nameData = Data(rel.utf8)
-                let crc = crc32(data)
-                let modDate = (try? url.resourceValues(
-                    forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? now
-                let (dosTime, dosDate) = dosDateTime(modDate)
-                let localOffset = UInt32(offset)
-
-                var local = Data()
-                local.append(u32(0x0403_4B50))          // local file header
-                local.append(u16(20))                   // version needed
-                local.append(u16(0x0800))               // UTF-8 names
-                local.append(u16(0))                    // stored
-                local.append(u16(dosTime))
-                local.append(u16(dosDate))
-                local.append(u32(crc))
-                local.append(u32(UInt32(data.count)))  // compressed = stored size
-                local.append(u32(UInt32(data.count)))
-                local.append(u16(UInt16(nameData.count)))
-                local.append(u16(0))                    // extra length
-                local.append(nameData)
-                try append(local)
-                try append(data)
-
-                var cen = Data()
-                cen.append(u32(0x0201_4B50))            // central directory header
-                cen.append(u16(20))                     // version made by
-                cen.append(u16(20))                     // version needed
-                cen.append(u16(0x0800))
-                cen.append(u16(0))
-                cen.append(u16(dosTime))
-                cen.append(u16(dosDate))
-                cen.append(u32(crc))
-                cen.append(u32(UInt32(data.count)))
-                cen.append(u32(UInt32(data.count)))
-                cen.append(u16(UInt16(nameData.count)))
-                cen.append(u16(0))                      // extra length
-                cen.append(u16(0))                      // comment length
-                cen.append(u16(0))                      // disk number
-                cen.append(u16(0))                      // internal attributes
-                cen.append(u32(0))                      // external attributes
-                cen.append(u32(localOffset))
-                cen.append(nameData)
-                central.append(cen)
-            }
-            let cdOffset = offset
-            try append(central)
-            var eocd = Data()
-            eocd.append(u32(0x0605_4B50))               // end of central directory
-            eocd.append(u16(0))
-            eocd.append(u16(0))
-            eocd.append(u16(UInt16(files.count)))
-            eocd.append(u16(UInt16(files.count)))
-            eocd.append(u32(UInt32(central.count)))
-            eocd.append(u32(UInt32(cdOffset)))
-            eocd.append(u16(0))
-            try append(eocd)
-            try? handle.close()
-        } catch let e as ResultsExportError {
-            try? handle.close()
-            try? fm.removeItem(at: destinationURL)
-            throw e
-        } catch {
-            try? handle.close()
-            try? fm.removeItem(at: destinationURL)
-            throw ResultsExportError.writeFailed(error.localizedDescription)
-        }
-        let size = (try? destinationURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
-        return Int64(size)
+public enum ResultsFiles {
+    /// The file to share, when it exists AND is non-empty. A
+    /// missing or empty file returns nil so the UI can say exactly
+    /// that instead of presenting an empty share — every export
+    /// tap confirms visibly (André's diagnostics rule).
+    public static func availableFile(resultsURL: URL,
+                                     _ file: ResultsFile) -> (url: URL, bytes: Int64)? {
+        let url = resultsURL.appendingPathComponent(file.fileName)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber, size.intValue > 0
+        else { return nil }
+        return (url, size.int64Value)
     }
+}
 
-    private static func dosDateTime(_ date: Date) -> (time: UInt16, date: UInt16) {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .current
-        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let year = min(max((c.year ?? 1980) - 1980, 0), 127)
-        let t = UInt16(((c.hour ?? 0) << 11) | ((c.minute ?? 0) << 5) | ((c.second ?? 0) / 2))
-        let d = UInt16((year << 9) | ((c.month ?? 1) << 5) | (c.day ?? 1))
-        return (t, d)
+// MARK: - Cold-launch detection (Build 7)
+//
+// load_cold on the LOAD record must be honest: a launch is a
+// genuine first launch only when the results store held NOTHING
+// when the app started — no prior records/log/images (an update
+// launch always has them) and no leftover marker from a previous
+// process (a first load that was killed leaves a marker + log, so
+// its relaunch is NOT cold either). RunRecorder evaluates this in
+// init, BEFORE its recovery appends write anything new.
+
+public enum ColdLaunch {
+    public static func isCold(priorResultsExist: Bool, priorMarkerExisted: Bool) -> Bool {
+        !priorResultsExist && !priorMarkerExisted
     }
 }
 
@@ -605,11 +522,36 @@ public struct LoadMarker: Codable, Equatable {
     /// phys_footprint sampled immediately before load, bytes.
     /// -1 = unavailable.
     public var footprintBeforeBytes: Int64
+    /// Build 7: which load phase the marker brackets — "gpu" (the
+    /// bridge's stage-0 GPU load; a leftover blocks auto pre-warm,
+    /// the Build 4–6 behaviour) or "ane" (the background ANE warm;
+    /// a leftover only pauses the warm for one launch — the app
+    /// was already generating on the GPU pipeline, so blocking the
+    /// whole pre-warm would punish a working app). Builds 4–6
+    /// wrote no phase; nil decodes as the stage-0 behaviour.
+    public var phase: String? = nil
 
-    public init(candidateID: String, startedAt: String, footprintBeforeBytes: Int64) {
+    public init(candidateID: String, startedAt: String,
+                footprintBeforeBytes: Int64, phase: String? = nil) {
         self.candidateID = candidateID
         self.startedAt = startedAt
         self.footprintBeforeBytes = footprintBeforeBytes
+        self.phase = phase
+    }
+
+    // Custom Decodable so markers written before Build 7 (no
+    // phase key) still decode; Encodable stays synthesized (it
+    // omits the key when phase is nil).
+    private enum CodingKeys: String, CodingKey {
+        case candidateID, startedAt, footprintBeforeBytes, phase
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        candidateID = try c.decode(String.self, forKey: .candidateID)
+        startedAt = try c.decode(String.self, forKey: .startedAt)
+        footprintBeforeBytes = try c.decode(Int64.self, forKey: .footprintBeforeBytes)
+        phase = try c.decodeIfPresent(String.self, forKey: .phase)
     }
 
     public func encoded() -> Data? { try? JSONEncoder().encode(self) }
@@ -620,17 +562,29 @@ public struct LoadMarker: Codable, Equatable {
 
     /// The record appended when a leftover marker is recovered.
     public func killedLoadRecord() -> RunRecord {
-        RunRecord(
+        let failureText: String
+        if phase == "ane" {
+            failureText = "process ended during the background ANE warm "
+                + "(load-in-progress marker left at relaunch; jetsam or "
+                + "suspension suspected) — the app was already generating "
+                + "on the GPU pipeline; candidate \(candidateID) ANE warm "
+                + "started \(startedAt), footprint before warm "
+                + "\(footprintBeforeBytes) bytes. The ANE warm is paused "
+                + "for the next launch only (no warm crash-loop)."
+        } else {
+            failureText = "killed during pipeline load (load-in-progress marker "
+                + "left at relaunch; jetsam during loadResources/ANE compile "
+                + "suspected) — candidate \(candidateID) load started \(startedAt), "
+                + "footprint before load \(footprintBeforeBytes) bytes"
+        }
+        return RunRecord(
             candidateID: candidateID, cellLabel: "LOAD-\(candidateID)",
             promptIndex: -1, prompt: "", seed: 0, steps: 0,
             runKind: "killed-load", ttfpMs: -1, stepTimesMs: [],
             taesdDecodeTimesMs: [], previewsDecoded: 0, finalDecodeMs: 0,
             totalMs: 0, peakFootprintBytes: footprintBeforeBytes,
             thermalSummary: "", producedImage: false,
-            failure: "killed during pipeline load (load-in-progress marker "
-                + "left at relaunch; jetsam during loadResources/ANE compile "
-                + "suspected) — candidate \(candidateID) load started \(startedAt), "
-                + "footprint before load \(footprintBeforeBytes) bytes")
+            failure: failureText)
     }
 }
 
@@ -922,6 +876,151 @@ public enum TAESDConversion {
             }
         }
         return bytes
+    }
+}
+
+// MARK: - GPU-first bridge state machine (Build 7)
+//
+// André's goal (2026-12-27): generating within 20 s of a COLD
+// install. A cold ANE compile of the A1 UNet cannot hit that on
+// the iPhone 13's A15 — but the GPU/Metal path compiles in
+// seconds. Build 7 therefore loads in three acts:
+//
+//   Stage 0 (GPU bridge): the pipeline loads with .cpuAndGPU
+//     compute units and the app is ready-to-generate the moment
+//     its stage 1 (TE + UNet) lands. load_gpu_ready_ms measures
+//     load start → this moment. The VAE follows in the background
+//     (wait-at-decode, as in Build 6).
+//   ANE warm (background): triggered by the first completed
+//     generation, or by 20 s idle on the GPU pipeline. It UNLOADS
+//     the GPU pipeline first and only then loads the ANE pipeline
+//     (Build 6's staged load) — the two UNets are never resident
+//     together. Resident weights are ~930 MB per pipeline (305 MB
+//     TE + 623 MB UNet on disk); both at once plus activations
+//     would peak far above the proven single-pipeline load peak
+//     on the 4 GB phone — the exact jetsam shape that killed
+//     Builds 3/4. The price is a not-ready GAP after first
+//     readiness — and a Generate tapped during the gap ABORTS the
+//     swap: the ANE attempt is discarded (its compile cache
+//     persists, so the next attempt is faster), the GPU pipeline
+//     reloads in seconds, and the tap generates on GPU. A tap
+//     never FAILS because a swap is in flight, and a generation
+//     already running always finishes on the pipeline it started.
+//   Swap: when the ANE stage 1 lands it becomes the active
+//     pipeline and the bridge is done (readyANE). If the ANE load
+//     FAILS, the GPU pipeline is reloaded and the bridge lands in
+//     degradedGPU for the rest of the launch — generating works,
+//     a clear log line says why, and nothing retries in a loop.
+//
+// The machine is pure and Foundation-only so the host tests pin
+// every transition; HarnessEngine owns the timers, tasks and
+// pipelines and only ever SENDS events. An event that is invalid
+// in the current phase is a NO-OP — racing completions (a stale
+// generation-finished arriving after the swap, a second idle
+// timer) must never corrupt the bridge.
+
+public enum PipelineKind: String, Equatable {
+    case gpu, ane
+    public var label: String { self == .gpu ? "GPU" : "ANE" }
+}
+
+public enum BridgePhase: String, Equatable {
+    /// No load started (or reset by a package switch).
+    case idle
+    /// Stage 0 in flight: nothing generatable yet.
+    case loadingGPU
+    /// GPU pipeline resident and active; ANE warm not started.
+    case readyGPU
+    /// GPU unloaded, ANE staged load in flight; generations wait
+    /// (and a Generate tap aborts the swap — see the machine).
+    case warmingANE
+    /// ANE warm failed; the GPU pipeline is being reloaded.
+    case recoveringGPU
+    /// ANE pipeline resident and active. Terminal (success).
+    case readyANE
+    /// ANE warm failed and the GPU pipeline was restored; the app
+    /// generates on GPU for the rest of this launch. Terminal.
+    case degradedGPU
+    /// The GPU stage-0 load itself failed. Retry re-runs the
+    /// whole bridge.
+    case failed
+
+    /// The pipeline generations may use in this phase, if any.
+    public var activeKind: PipelineKind? {
+        switch self {
+        case .readyGPU, .degradedGPU: return .gpu
+        case .readyANE: return .ane
+        case .idle, .loadingGPU, .warmingANE, .recoveringGPU, .failed: return nil
+        }
+    }
+
+    /// True while a load or swap is in flight and a generation
+    /// must wait rather than start.
+    public var generationsMustWait: Bool {
+        switch self {
+        case .loadingGPU, .warmingANE, .recoveringGPU: return true
+        case .idle, .readyGPU, .readyANE, .degradedGPU, .failed: return false
+        }
+    }
+
+    /// True only in the one phase the ANE warm may start from.
+    public var canStartAneWarm: Bool { self == .readyGPU }
+}
+
+public enum BridgeEvent: Equatable {
+    case start
+    case gpuLoadSucceeded
+    case gpuLoadFailed
+    /// A demo/cell activity completed while on the GPU pipeline.
+    case generationCompleted
+    /// The post-ready idle timer fired while on the GPU pipeline.
+    case idleTimeout
+    /// A Generate was requested during the ANE warm: abort the
+    /// swap and return to the GPU pipeline.
+    case generateRequestedWhileWarming
+    case aneLoadSucceeded
+    case aneLoadFailed
+    case reset
+}
+
+public struct BridgeStateMachine: Equatable {
+    public private(set) var phase: BridgePhase = .idle
+
+    public init() {}
+
+    /// Send an event; returns the resulting phase. Invalid
+    /// (event, phase) pairs are no-ops by design (see header).
+    @discardableResult
+    public mutating func send(_ event: BridgeEvent) -> BridgePhase {
+        switch (phase, event) {
+        case (_, .reset):
+            phase = .idle
+        case (.idle, .start), (.failed, .start):
+            phase = .loadingGPU
+        case (.loadingGPU, .gpuLoadSucceeded):
+            phase = .readyGPU
+        case (.loadingGPU, .gpuLoadFailed):
+            phase = .failed
+        case (.readyGPU, .generationCompleted), (.readyGPU, .idleTimeout):
+            phase = .warmingANE
+        case (.warmingANE, .generateRequestedWhileWarming):
+            // Back to loadingGPU: the warm task discards the ANE
+            // attempt and reloads the GPU pipeline; its
+            // gpuLoadSucceeded lands in readyGPU (NOT degraded —
+            // an abort is not a failure).
+            phase = .loadingGPU
+        case (.warmingANE, .aneLoadSucceeded):
+            phase = .readyANE
+        case (.warmingANE, .aneLoadFailed):
+            phase = .recoveringGPU
+        case (.recoveringGPU, .gpuLoadSucceeded):
+            phase = .degradedGPU
+        case (.recoveringGPU, .gpuLoadFailed):
+            phase = .failed
+        default:
+            break
+        }
+        return phase
     }
 }
 

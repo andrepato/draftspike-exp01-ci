@@ -74,79 +74,62 @@ check(row.split(separator: ",", omittingEmptySubsequences: false).count >= 17, "
 check(row.contains("\"a red fox sitting in snow, morning light, photograph\""), "csv escapes prompt with commas")
 check(RunRecord.csvHeader.hasPrefix("candidate,cell,prompt_index"), "csv header")
 
-// Results export: CRC-32 known vectors + archive naming
-check(ResultsExporter.crc32(Data("123456789".utf8)) == 0xCBF43926, "crc32 standard check value")
-check(ResultsExporter.crc32(Data()) == 0, "crc32 empty input")
-let gmt = TimeZone(identifier: "GMT")!
-var gmtCal = Calendar(identifier: .gregorian)
-gmtCal.timeZone = gmt
-let dec20 = gmtCal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12))!
-check(ResultsExporter.archiveName(for: dec20, timeZone: gmt) == "draftspike-results-2026-12-20.zip",
-      "archive name is draftspike-results-<date>.zip")
+// Results export (Build 7: per-file shares — the zip is GONE).
+// André rejected the whole-folder zip: the PNGs blew past the
+// 25 MB chat upload limit. The UI now shares runs.csv and
+// cell-log.txt individually; these checks pin the two file names
+// and the availability gate (missing/empty -> nil -> the UI says
+// so instead of sharing nothing).
+check(ResultsFile.runsCSV.fileName == "runs.csv"
+      && ResultsFile.cellLog.fileName == "cell-log.txt",
+      "export files are runs.csv and cell-log.txt")
+check(ResultsFile.allCases == [.runsCSV, .cellLog],
+      "exactly two shareable files — no zip, no PNG bundle")
 
-// Results export: fixture folder -> zip -> parse the archive back
+// Fixture folder: hasResults gate + per-file availability.
 let fm = FileManager.default
 let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory())
     .appendingPathComponent("draftspike-export-test-\(ProcessInfo.processInfo.processIdentifier)")
 let resultsDir = tmpRoot.appendingPathComponent("exp01-results")
 try? fm.removeItem(at: tmpRoot)
 check(!ResultsExporter.hasResults(resultsURL: resultsDir), "no results: folder missing")
+check(ResultsFiles.availableFile(resultsURL: resultsDir, .runsCSV) == nil
+      && ResultsFiles.availableFile(resultsURL: resultsDir, .cellLog) == nil,
+      "no files shareable when the folder is missing")
 try! fm.createDirectory(at: resultsDir, withIntermediateDirectories: true)
 check(!ResultsExporter.hasResults(resultsURL: resultsDir), "no results: folder empty")
 try! "[]".write(to: resultsDir.appendingPathComponent("runs.json"), atomically: true, encoding: .utf8)
 check(!ResultsExporter.hasResults(resultsURL: resultsDir), "no results: runs.json is an empty array")
-do {
-    _ = try ResultsExporter.makeArchive(resultsURL: resultsDir,
-                                        destinationURL: tmpRoot.appendingPathComponent("out.zip"))
-    check(false, "export with no results throws .noResults")
-} catch ResultsExportError.noResults {
-    check(true, "export with no results throws .noResults")
-} catch {
-    check(false, "export with no results throws .noResults")
-}
-check(!fm.fileExists(atPath: tmpRoot.appendingPathComponent("out.zip").path),
-      "no archive file left behind after .noResults")
+check(ResultsFiles.availableFile(resultsURL: resultsDir, .runsCSV) == nil,
+      "runs.csv unavailable before it exists")
 
 // One recorded run + nested per-run PNGs (the shape RunRecorder writes)
 try! JSONEncoder().encode([record]).write(to: resultsDir.appendingPathComponent("runs.json"))
-try! "candidate,cell\n".write(to: resultsDir.appendingPathComponent("runs.csv"),
-                              atomically: true, encoding: .utf8)
+let csvText = RunRecord.csvHeader + "\n" + record.csvRow() + "\n"
+try! csvText.write(to: resultsDir.appendingPathComponent("runs.csv"),
+                   atomically: true, encoding: .utf8)
 let runDir = resultsDir.appendingPathComponent("A1-4steps/p0-s101")
 try! fm.createDirectory(at: runDir, withIntermediateDirectories: true)
 let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
 try! pngBytes.write(to: runDir.appendingPathComponent("final.png"))
 try! pngBytes.write(to: runDir.appendingPathComponent("preview-0.png"))
 check(ResultsExporter.hasResults(resultsURL: resultsDir), "results detected after one recorded run")
-
-let zipURL = tmpRoot.appendingPathComponent("draftspike-results-test.zip")
-let zipSize = try! ResultsExporter.makeArchive(resultsURL: resultsDir, destinationURL: zipURL)
-let zipData = try! Data(contentsOf: zipURL)
-check(zipSize == Int64(zipData.count), "export returns the archive's byte size")
-check(zipData.starts(with: [0x50, 0x4B, 0x03, 0x04]), "zip starts with a local file header")
-
-// Minimal stored-entry parser: walk the local headers, collect names + payloads
-func le16(_ d: Data, _ o: Int) -> Int { Int(d[o]) | (Int(d[o + 1]) << 8) }
-func le32(_ d: Data, _ o: Int) -> Int {
-    Int(d[o]) | (Int(d[o + 1]) << 8) | (Int(d[o + 2]) << 16) | (Int(d[o + 3]) << 24)
-}
-var zipEntries: [(String, Data)] = []
-var zipOff = 0
-while zipOff + 4 <= zipData.count, le32(zipData, zipOff) == 0x04034B50 {
-    let entrySize = le32(zipData, zipOff + 18)
-    let nameLen = le16(zipData, zipOff + 26)
-    let extraLen = le16(zipData, zipOff + 28)
-    let name = String(decoding: zipData[(zipOff + 30)..<(zipOff + 30 + nameLen)], as: UTF8.self)
-    let start = zipOff + 30 + nameLen + extraLen
-    zipEntries.append((name, zipData[start..<(start + entrySize)]))
-    zipOff = start + entrySize
-}
-check(zipEntries.map { $0.0 } == ["A1-4steps/p0-s101/final.png", "A1-4steps/p0-s101/preview-0.png",
-                                  "runs.csv", "runs.json"],
-      "zip holds the whole results folder, sorted, with relative paths")
-check(zipEntries.first { $0.0 == "A1-4steps/p0-s101/final.png" }?.1 == pngBytes,
-      "stored PNG payload round-trips byte-exact")
-check(le32(zipData, zipData.count - 22) == 0x06054B50,
-      "zip ends with the end-of-central-directory record")
+let csvShare = ResultsFiles.availableFile(resultsURL: resultsDir, .runsCSV)
+check(csvShare != nil && csvShare!.url == resultsDir.appendingPathComponent("runs.csv")
+      && csvShare!.bytes == Int64(csvText.utf8.count),
+      "runs.csv shareable in place, with its real byte size")
+check(ResultsFiles.availableFile(resultsURL: resultsDir, .cellLog) == nil,
+      "cell-log unavailable while missing")
+try! "".write(to: resultsDir.appendingPathComponent("cell-log.txt"),
+              atomically: true, encoding: .utf8)
+check(ResultsFiles.availableFile(resultsURL: resultsDir, .cellLog) == nil,
+      "an EMPTY cell-log.txt is not shareable")
+let logLine = "[2026-12-27] prewarm start: A1\n"
+try! logLine.write(to: resultsDir.appendingPathComponent("cell-log.txt"),
+                   atomically: true, encoding: .utf8)
+let logShare = ResultsFiles.availableFile(resultsURL: resultsDir, .cellLog)
+check(logShare != nil && logShare!.bytes == Int64(logLine.utf8.count),
+      "a non-empty cell-log.txt is shareable with its real size")
 try? fm.removeItem(at: tmpRoot)
 
 // Package discovery: bundled packages read in place, no copy.
@@ -200,8 +183,9 @@ check(found2.first?.hasTAESD == false,
       "override reports its own contents (no TAESD), not the bundled one's")
 try? fm.removeItem(at: bpRoot)
 
-// Build 4: a log-only results folder exports (crash-during-load
-// evidence). Fresh fixture: ONLY cell-log.txt present.
+// Build 4: a log-only results folder counts as results
+// (crash-during-load evidence). Fresh fixture: ONLY cell-log.txt
+// present. Build 7: it is also the shareable file on its own.
 let logRoot = tmpRoot.appendingPathComponent("logonly-test")
 let logResults = logRoot.appendingPathComponent("exp01-results")
 try? fm.removeItem(at: logRoot)
@@ -217,14 +201,11 @@ try! logText.write(to: logResults.appendingPathComponent("cell-log.txt"),
                    atomically: true, encoding: .utf8)
 check(ResultsExporter.hasResults(resultsURL: logResults),
       "log-only: a non-empty cell-log.txt alone counts as results (Build 4)")
-let logZipURL = logRoot.appendingPathComponent("logonly.zip")
-let logZipSize = try! ResultsExporter.makeArchive(resultsURL: logResults,
-                                                  destinationURL: logZipURL)
-let logZipData = try! Data(contentsOf: logZipURL)
-check(logZipSize == Int64(logZipData.count) && logZipData.starts(with: [0x50, 0x4B, 0x03, 0x04]),
-      "log-only: archive is written and is a zip")
-check(String(decoding: logZipData, as: UTF8.self).contains("cell-log.txt"),
-      "log-only: archive contains cell-log.txt")
+check(ResultsFiles.availableFile(resultsURL: logResults, .cellLog)?.bytes
+        == Int64(logText.utf8.count),
+      "log-only: the log shares on its own (Build 7 per-file export)")
+check(ResultsFiles.availableFile(resultsURL: logResults, .runsCSV) == nil,
+      "log-only: runs.csv honestly unavailable when no run was recorded")
 try? fm.removeItem(at: logRoot)
 
 // Build 4: load-in-progress marker roundtrip + killed-load record.
@@ -419,13 +400,13 @@ let loadDecoded = try! JSONDecoder().decode(RunRecord.self,
     from: JSONEncoder().encode(loadRecord))
 check(loadDecoded == loadRecord, "load record JSON roundtrip keeps the stage breakdown")
 let oldHeader = "candidate,cell,prompt_index,prompt,seed,steps,run_kind,ttfp_ms,step_times_ms,taesd_decode_ms,previews_decoded,final_decode_ms,total_ms,peak_footprint_bytes,thermal,produced_image,failure"
-check(RunRecord.csvHeader == oldHeader + ",load_stage1_ms,load_stage2_ms,load_components_ms",
-      "csv: Build 6 columns append AFTER the 17 Build 1-5 columns, positions unchanged")
+check(RunRecord.csvHeader.hasPrefix(oldHeader + ",load_stage1_ms,load_stage2_ms,load_components_ms,"),
+      "csv: Build 6 columns append AFTER the 17 Build 1-5 columns, positions unchanged (Build 7 appends after them)")
 let loadRow = loadRecord.csvRow()
-check(loadRow.hasSuffix(",21000.0,9500.5,TextEncoder=9000.0;UNet=20500.0;TAESD=120.0;VAEDecoder=9500.0"),
-      "csv: load row ends with stage1, stage2, components")
-check(record.csvRow().hasSuffix(",-1.0,-1.0,"),
-      "csv: ordinary runs record -1/-1/empty for the load fields")
+check(loadRow.hasSuffix(",21000.0,9500.5,TextEncoder=9000.0;UNet=20500.0;TAESD=120.0;VAEDecoder=9500.0,-1.0,0"),
+      "csv: load row carries stage1, stage2, components, then the Build 7 defaults")
+check(record.csvRow().hasSuffix(",-1.0,-1.0,,-1.0,0"),
+      "csv: ordinary runs record -1/-1/empty for the load fields, then the Build 7 defaults")
 let build5JSON = """
 {"candidateID":"A1","cellLabel":"LOAD-A1","promptIndex":-1,"prompt":"",\
 "seed":0,"steps":0,"runKind":"load","ttfpMs":-1,"stepTimesMs":[],\
@@ -437,6 +418,125 @@ let build5Record = try! JSONDecoder().decode(RunRecord.self, from: Data(build5JS
 check(build5Record.totalMs == 70123 && build5Record.loadStage1Ms == -1
       && build5Record.loadStage2Ms == -1 && build5Record.loadComponentMs == "",
       "a Build 5-shaped record (no load keys) still decodes, with defaults")
+
+// MARK: - Build 7: GPU-first bridge — marker phase, cold flag,
+// record fields, state machine
+
+// Load marker phase: roundtrip, pre-Build-7 JSON (no phase key)
+// decodes as the stage-0 behaviour, and the killed record text
+// distinguishes a killed ANE warm from a killed first load.
+let aneMarker = LoadMarker(candidateID: "A1",
+                           startedAt: "2026-12-27T21:00:00Z",
+                           footprintBeforeBytes: 987_654,
+                           phase: "ane")
+let aneMarkerData = aneMarker.encoded()
+check(aneMarkerData != nil && LoadMarker.decoded(from: aneMarkerData!) == aneMarker,
+      "load marker with phase roundtrips")
+let preB7MarkerJSON = """
+{"candidateID":"A1","startedAt":"2026-12-21T20:00:00Z","footprintBeforeBytes":123456789}
+"""
+let preB7Marker = LoadMarker.decoded(from: Data(preB7MarkerJSON.utf8))
+check(preB7Marker != nil && preB7Marker!.phase == nil
+      && preB7Marker!.candidateID == "A1",
+      "a pre-Build-7 marker (no phase key) still decodes, phase nil")
+let killedWarm = aneMarker.killedLoadRecord()
+check(killedWarm.runKind == "killed-load"
+      && killedWarm.failure.contains("background ANE warm")
+      && killedWarm.failure.contains("already generating on the GPU"),
+      "killed ANE-warm record says the app was already generating on GPU")
+check(marker.killedLoadRecord().failure.contains("killed during pipeline load"),
+      "a phase-less marker keeps the Build 4-6 killed-load wording")
+
+// Cold launch: only a truly empty store with no markers is cold.
+check(ColdLaunch.isCold(priorResultsExist: false, priorMarkerExisted: false),
+      "cold: empty store, no marker")
+check(!ColdLaunch.isCold(priorResultsExist: true, priorMarkerExisted: false),
+      "not cold: prior results exist (update launch)")
+check(!ColdLaunch.isCold(priorResultsExist: false, priorMarkerExisted: true),
+      "not cold: a leftover marker means a previous process ran")
+
+// Run record Build 7 fields: roundtrip, CSV placement after the
+// Build 6 columns, and Build 6-shaped JSON decoding to defaults.
+var bridgeRecord = record
+bridgeRecord.runKind = "load"
+bridgeRecord.loadGpuReadyMs = 4200.5
+bridgeRecord.loadCold = true
+let bridgeDecoded = try! JSONDecoder().decode(RunRecord.self,
+    from: JSONEncoder().encode(bridgeRecord))
+check(bridgeDecoded == bridgeRecord, "bridge load record JSON roundtrip keeps gpu-ready + cold")
+check(RunRecord.csvHeader.hasSuffix(",load_stage1_ms,load_stage2_ms,load_components_ms,load_gpu_ready_ms,load_cold"),
+      "csv: Build 7 columns append after Build 6's, positions unchanged")
+check(bridgeRecord.csvRow().hasSuffix(",4200.5,1"),
+      "csv: bridge row ends with gpu_ready then cold=1")
+check(record.csvRow().hasSuffix(",-1.0,0"),
+      "csv: ordinary runs record -1 gpu-ready and cold=0")
+let build6JSON = """
+{"candidateID":"A1","cellLabel":"LOAD-A1","promptIndex":-1,"prompt":"",\
+"seed":0,"steps":0,"runKind":"load","ttfpMs":-1,"stepTimesMs":[],\
+"taesdDecodeTimesMs":[],"previewsDecoded":0,"finalDecodeMs":0,\
+"totalMs":45000,"peakFootprintBytes":1500000000,"thermalSummary":"",\
+"producedImage":false,"failure":"staged load","loadStage1Ms":20000,\
+"loadStage2Ms":9000,"loadComponentMs":"UNet=19000.0"}
+"""
+let build6Record = try! JSONDecoder().decode(RunRecord.self, from: Data(build6JSON.utf8))
+check(build6Record.loadGpuReadyMs == -1 && build6Record.loadCold == false
+      && build6Record.loadStage1Ms == 20000,
+      "a Build 6-shaped record (no gpu/cold keys) still decodes, with defaults")
+
+// Bridge state machine: the full happy path, the abort path, the
+// degraded path, and invalid events as no-ops.
+var bridge = BridgeStateMachine()
+check(bridge.phase == .idle && bridge.phase.activeKind == nil,
+      "bridge starts idle, nothing generatable")
+check(bridge.send(.generationCompleted) == .idle,
+      "bridge: generationCompleted in idle is a no-op")
+check(bridge.send(.start) == .loadingGPU && bridge.phase.generationsMustWait,
+      "bridge: start -> loadingGPU, generations wait")
+check(bridge.send(.gpuLoadSucceeded) == .readyGPU
+      && bridge.phase.activeKind == .gpu && bridge.phase.canStartAneWarm,
+      "bridge: GPU ready -> readyGPU, GPU active, warm may start")
+check(bridge.send(.idleTimeout) == .warmingANE
+      && bridge.phase.activeKind == nil && bridge.phase.generationsMustWait,
+      "bridge: idle timeout starts the warm; during it nothing is active and taps wait/abort")
+check(bridge.send(.aneLoadSucceeded) == .readyANE && bridge.phase.activeKind == .ane,
+      "bridge: ANE landed -> readyANE, ANE active")
+check(bridge.send(.generationCompleted) == .readyANE && bridge.send(.idleTimeout) == .readyANE,
+      "bridge: readyANE is terminal — stale triggers are no-ops")
+check(bridge.send(.reset) == .idle, "bridge: reset -> idle (package switch)")
+
+var abortBridge = BridgeStateMachine()
+abortBridge.send(.start); abortBridge.send(.gpuLoadSucceeded)
+check(abortBridge.send(.generationCompleted) == .warmingANE,
+      "bridge: first completed generation triggers the warm")
+check(abortBridge.send(.generateRequestedWhileWarming) == .loadingGPU,
+      "bridge: a Generate tap during the warm aborts back to loadingGPU")
+check(abortBridge.send(.gpuLoadSucceeded) == .readyGPU,
+      "bridge: abort + GPU reload lands in readyGPU, NOT degraded (an abort is not a failure)")
+check(abortBridge.send(.generationCompleted) == .warmingANE
+      && abortBridge.send(.aneLoadSucceeded) == .readyANE,
+      "bridge: after an abort the warm can be re-attempted and succeed")
+
+var failBridge = BridgeStateMachine()
+failBridge.send(.start); failBridge.send(.gpuLoadSucceeded); failBridge.send(.idleTimeout)
+check(failBridge.send(.aneLoadFailed) == .recoveringGPU && failBridge.phase.generationsMustWait,
+      "bridge: ANE failure -> recoveringGPU, generations wait for the restore")
+check(failBridge.send(.gpuLoadSucceeded) == .degradedGPU && failBridge.phase.activeKind == .gpu,
+      "bridge: GPU restored -> degradedGPU, generating on GPU")
+check(failBridge.send(.generationCompleted) == .degradedGPU
+      && failBridge.send(.idleTimeout) == .degradedGPU,
+      "bridge: degradedGPU is terminal — no warm retry loop this launch")
+
+var deadBridge = BridgeStateMachine()
+deadBridge.send(.start)
+check(deadBridge.send(.gpuLoadFailed) == .failed && deadBridge.phase.activeKind == nil,
+      "bridge: GPU stage-0 failure -> failed, nothing generatable")
+check(deadBridge.send(.start) == .loadingGPU,
+      "bridge: Retry from failed re-runs the whole bridge")
+var deadRestore = BridgeStateMachine()
+deadRestore.send(.start); deadRestore.send(.gpuLoadSucceeded)
+deadRestore.send(.idleTimeout); deadRestore.send(.aneLoadFailed)
+check(deadRestore.send(.gpuLoadFailed) == .failed,
+      "bridge: GPU restore failure after an ANE failure -> failed (the honest end state)")
 
 print(failures == 0 ? "ALL HOST TESTS PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)
