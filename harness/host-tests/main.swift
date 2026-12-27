@@ -349,5 +349,94 @@ check(TAESDConversion.rgbaBytes(values: decoded16!, shape: [1, 4, 2, 2],
                                 strides: [16, 4, 2, 1]) == nil,
       "a non-3-channel shape is refused")
 
+// MARK: - Build 6: staged parallel load plan + timing book
+//
+// The stage split is the warm-up fix's policy: stage 1 is what
+// generation needs to START (text encoder + UNet + TAESD), stage 2
+// is the final-decode path (VAE decoder + optionals). If this
+// drifts, the device numbers stop meaning what the record claims.
+
+check(LoadPlan.stage1(hasTAESD: true) == [.textEncoder, .unet, .taesd],
+      "stage 1 = TE + UNet + TAESD when the package has TAESD")
+check(LoadPlan.stage1(hasTAESD: false) == [.textEncoder, .unet],
+      "stage 1 without TAESD = TE + UNet")
+check(LoadPlan.stage2(hasVAEEncoder: false, hasControlNet: false, hasSafetyChecker: false) == [.vaeDecoder],
+      "stage 2 for the bundled packages = VAE decoder only")
+check(LoadPlan.stage2(hasVAEEncoder: true, hasControlNet: true, hasSafetyChecker: true)
+        == [.vaeDecoder, .vaeEncoder, .controlNet, .safetyChecker],
+      "stage 2 carries every optional component the package has")
+check(!LoadPlan.stage1(hasTAESD: true).contains(.vaeDecoder)
+        && !LoadPlan.stage2(hasVAEEncoder: true, hasControlNet: true, hasSafetyChecker: true).contains(.unet),
+      "stages are disjoint: the VAE never delays readiness, the UNet never waits for stage 2")
+check(LoadComponent.fromVendoredName("TextEncoder") == .textEncoder
+      && LoadComponent.fromVendoredName("UNet") == .unet
+      && LoadComponent.fromVendoredName("VAEDecoder") == .vaeDecoder
+      && LoadComponent.fromVendoredName("VAEEncoder") == .vaeEncoder
+      && LoadComponent.fromVendoredName("ControlNet") == .controlNet
+      && LoadComponent.fromVendoredName("SafetyChecker") == .safetyChecker
+      && LoadComponent.fromVendoredName("Nope") == nil,
+      "vendored loader names map to load components")
+
+// Timing book: canonical order regardless of completion order,
+// exact CSV formatting, last write wins.
+let book = LoadTimingBook()
+book.record(.vaeDecoder, ms: 9000)
+book.record(.unet, ms: 61000)
+book.record(.textEncoder, ms: 30500.26)
+book.record(.taesd, ms: 120)
+check(book.formatted() == "TextEncoder=30500.3;UNet=61000.0;TAESD=120.0;VAEDecoder=9000.0",
+      "timing book formats in canonical order at 1 decimal")
+check(book.ms(for: .unet) == 61000 && book.ms(for: .vaeEncoder) == nil,
+      "timing book lookup hits and misses correctly")
+check(abs(book.sumMs() - 100620.26) < 1e-9, "timing book sums component durations")
+book.record(.unet, ms: 60000)
+check(book.ms(for: .unet) == 60000 && book.recordedComponents.count == 4,
+      "timing book: re-recording a component replaces, never duplicates")
+check(LoadTimingBook().formatted() == "" && LoadTimingBook().sumMs() == 0,
+      "empty timing book formats empty")
+
+// Timing book under concurrent writes (the parallel loader
+// reports from arbitrary threads): every component lands exactly
+// once, no crash, no torn state.
+let concurrentBook = LoadTimingBook()
+DispatchQueue.concurrentPerform(iterations: 700) { i in
+    concurrentBook.record(LoadComponent.allCases[i % LoadComponent.allCases.count],
+                          ms: Double(i))
+}
+check(concurrentBook.recordedComponents == LoadComponent.canonicalOrder,
+      "timing book survives 700 concurrent writes with every component recorded")
+
+// Run record: Build 6 load fields — roundtrip, CSV placement, and
+// backward-compatible decoding of a Build 5-shaped record (the
+// phone's existing runs.json must survive the upgrade, or every
+// prior record is silently dropped on the first Build 6 append).
+var loadRecord = record
+loadRecord.runKind = "load"
+loadRecord.loadStage1Ms = 21000
+loadRecord.loadStage2Ms = 9500.5
+loadRecord.loadComponentMs = "TextEncoder=9000.0;UNet=20500.0;TAESD=120.0;VAEDecoder=9500.0"
+let loadDecoded = try! JSONDecoder().decode(RunRecord.self,
+    from: JSONEncoder().encode(loadRecord))
+check(loadDecoded == loadRecord, "load record JSON roundtrip keeps the stage breakdown")
+let oldHeader = "candidate,cell,prompt_index,prompt,seed,steps,run_kind,ttfp_ms,step_times_ms,taesd_decode_ms,previews_decoded,final_decode_ms,total_ms,peak_footprint_bytes,thermal,produced_image,failure"
+check(RunRecord.csvHeader == oldHeader + ",load_stage1_ms,load_stage2_ms,load_components_ms",
+      "csv: Build 6 columns append AFTER the 17 Build 1-5 columns, positions unchanged")
+let loadRow = loadRecord.csvRow()
+check(loadRow.hasSuffix(",21000.0,9500.5,TextEncoder=9000.0;UNet=20500.0;TAESD=120.0;VAEDecoder=9500.0"),
+      "csv: load row ends with stage1, stage2, components")
+check(record.csvRow().hasSuffix(",-1.0,-1.0,"),
+      "csv: ordinary runs record -1/-1/empty for the load fields")
+let build5JSON = """
+{"candidateID":"A1","cellLabel":"LOAD-A1","promptIndex":-1,"prompt":"",\
+"seed":0,"steps":0,"runKind":"load","ttfpMs":-1,"stepTimesMs":[],\
+"taesdDecodeTimesMs":[],"previewsDecoded":0,"finalDecodeMs":0,\
+"totalMs":70123,"peakFootprintBytes":1500000000,"thermalSummary":"",\
+"producedImage":false,"failure":"resident load"}
+"""
+let build5Record = try! JSONDecoder().decode(RunRecord.self, from: Data(build5JSON.utf8))
+check(build5Record.totalMs == 70123 && build5Record.loadStage1Ms == -1
+      && build5Record.loadStage2Ms == -1 && build5Record.loadComponentMs == "",
+      "a Build 5-shaped record (no load keys) still decodes, with defaults")
+
 print(failures == 0 ? "ALL HOST TESTS PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

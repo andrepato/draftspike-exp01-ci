@@ -3,6 +3,29 @@ import CoreML
 import StableDiffusion
 import UIKit
 
+/// Experiment 01 harness engine — Build 6.
+///
+/// Build 6 changes (André's order 2026-12-27, after Build 5
+/// passed on his iPhone 13 but warm-up took ~70 s):
+///  - PARALLEL load: the vendored pipeline gained staged loaders
+///    (loadStage1Resources / loadStage2Resources) that load the
+///    independent components concurrently instead of upstream's
+///    strict sequence, reporting each component's duration.
+///  - STAGED warm-up: stage 1 (text encoder + UNet, TAESD
+///    alongside) makes the app ready-to-generate; stage 2 (VAE
+///    decoder) loads in the background immediately after, and a
+///    Generate that reaches final decode first WAITS for the VAE
+///    inside the vendored decodeToImages() — never fails.
+///  - Per-component timing everywhere: cell log lines for both
+///    stages and load_stage1_ms / load_stage2_ms /
+///    load_components_ms columns on the LOAD run record, against
+///    Build 5's ~70 s single figure.
+///  - The load marker still brackets stage 1 (cleared when it
+///    lands), Retry re-runs the whole staged load, BGContinued
+///    completes at ready-to-generate, and the footprint sampler
+///    runs until stage 2 settles so the recorded peak covers the
+///    parallel spike.
+///
 /// Experiment 01 harness engine — Build 5.
 ///
 /// Build 5 changes (André's order 2026-12-27, after the Build 4
@@ -44,14 +67,13 @@ import UIKit
 ///     recovered by RunRecorder as a "killed-load" record, and the
 ///     pre-warm is then NOT auto-retried (manual Retry only), so a
 ///     load jetsam cannot crash-loop.
-///     Deviation, recorded honestly: the vendored pipeline's
-///     loadResources() is a single monolithic call (with
-///     reduceMemory it prewarms text-encoder → UNet → VAE
-///     internally, one at a time), so per-component sub-step
-///     logging would require forking the vendored pipeline. The
-///     marker brackets the whole call instead: stage text shows
-///     "Loading pipeline (ANE compile)…" with live elapsed, and a
-///     kill anywhere inside loadResources() is still caught.
+///     Build 4 deviation, closed in Build 6: the vendored
+///     pipeline's loadResources() was a single monolithic call, so
+///     the marker bracketed the whole load with no per-component
+///     breakdown. Build 6 forked the vendored loader (staged
+///     parallel loaders with per-component callbacks), and the
+///     marker now brackets stage 1 — the part that must complete
+///     before the app is usable.
 ///  3. ZERO-WAIT DEMO (primary) — type a prompt, tap Generate: the
 ///     canvas shows a seeded-noise shimmer frame in the same frame
 ///     (<100 ms, generated locally from the run's seed), then each
@@ -85,13 +107,30 @@ final class HarnessEngine: ObservableObject {
         private(set) var packageID: String?
         private(set) var loadInProgress = false
         private(set) var loadError: String?
+        // Build 6 staged load: loadInProgress tracks STAGE 1 only
+        // (the pipeline is generatable the moment it clears).
+        // Stage 2 (VAE) runs in the background afterwards; its
+        // state is tracked separately, and every load carries a
+        // generation number so a superseded load's stage-2
+        // completion (package switched mid-load) can be told apart
+        // from the current one and ignored.
+        private(set) var stage2InProgress = false
+        private(set) var stage2Error: String?
+        private var loadGeneration = 0
 
-        func beginLoad(packageID: String) {
+        /// Begin a load; returns its generation number.
+        @discardableResult
+        func beginLoad(packageID: String) -> Int {
             lock.lock()
             loadInProgress = true
             loadError = nil
+            stage2InProgress = false
+            stage2Error = nil
             self.packageID = packageID
+            loadGeneration += 1
+            let generation = loadGeneration
             lock.unlock()
+            return generation
         }
         func store(pipeline: StableDiffusionPipeline, taesd: TAESDPreviewDecoder?) {
             lock.lock()
@@ -108,6 +147,32 @@ final class HarnessEngine: ObservableObject {
             taesd = nil
             lock.unlock()
         }
+        /// Mark stage 2 running for `generation`. False when the
+        /// generation is no longer current (superseded load).
+        func beginStage2(generation: Int) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard generation == loadGeneration else { return false }
+            stage2InProgress = true
+            stage2Error = nil
+            return true
+        }
+        /// Settle stage 2 for `generation`. False when superseded —
+        /// the caller then skips its record/log writes.
+        func finishStage2(generation: Int, error: String?) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard generation == loadGeneration else { return false }
+            stage2InProgress = false
+            stage2Error = error
+            return true
+        }
+        func currentGeneration() -> Int {
+            lock.lock(); defer { lock.unlock() }
+            return loadGeneration
+        }
+        func stage2State() -> (inProgress: Bool, error: String?) {
+            lock.lock(); defer { lock.unlock() }
+            return (stage2InProgress, stage2Error)
+        }
         func snapshot() -> (pipeline: StableDiffusionPipeline, taesd: TAESDPreviewDecoder?, packageID: String)? {
             lock.lock(); defer { lock.unlock() }
             guard let pipeline, let packageID else { return nil }
@@ -121,6 +186,8 @@ final class HarnessEngine: ObservableObject {
             lock.lock(); defer { lock.unlock() }
             let old = pipeline
             pipeline = nil; taesd = nil; packageID = nil; loadError = nil
+            stage2InProgress = false; stage2Error = nil
+            loadGeneration += 1   // invalidate any pending stage 2
             return old
         }
     }
@@ -431,19 +498,52 @@ final class HarnessEngine: ObservableObject {
                     self.warmStage = "Load failed"
                 }
             }
+            // Build 6: stage 1 landing made the app ready (above);
+            // when the background stage 2 (VAE) settles, say so —
+            // the status then distinguishes "ready" from "fully
+            // resident". A stage-2 failure changes nothing visible:
+            // generation still works, the VAE retries at decode.
+            if ok {
+                while box.stage2State().inProgress {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if box.state().warmPackageID != pkg.id { return }
+                }
+                let stage2 = box.stage2State()
+                await MainActor.run {
+                    if self.isWarm, self.selectedPackageID == pkg.id,
+                       stage2.error == nil {
+                        self.warmStage = "\(pkg.id) fully warm — all models resident"
+                    }
+                }
+            }
         }
     }
 
     /// The load itself, run off the main actor. Writes the
-    /// load-in-progress marker (flushed) BEFORE loadResources(),
-    /// logs footprint before/after, clears the marker on any
-    /// completed outcome (success or thrown error — a process kill
-    /// is the only path that leaves it behind, which is the point).
+    /// load-in-progress marker (flushed) BEFORE the load starts,
+    /// logs footprint before/after, clears the marker when stage 1
+    /// lands (success) or on a thrown stage-1 error — a process
+    /// kill during stage 1 is the only path that leaves it behind,
+    /// which is the point.
+    ///
+    /// Build 6: the load is STAGED and PARALLEL (LoadPlan in
+    /// Exp01Core pins the split). Stage 1 loads text encoder +
+    /// UNet concurrently (vendored loadStage1Resources) while the
+    /// TAESD decoder loads alongside on its own task; when stage 1
+    /// lands the pipeline is stored and this function returns —
+    /// the app is ready to generate. Stage 2 (VAE decoder) then
+    /// loads in the background; a generation that reaches final
+    /// decode first waits for it inside the vendored
+    /// decodeToImages(). The LOAD run record is written by the
+    /// stage-2 completion (its total_ms spans load start → stage
+    /// 2 settled, comparable to Build 5's single figure); the
+    /// stage-1 line is already in the cell log before that, so a
+    /// kill during stage 2 still leaves the stage-1 evidence.
     nonisolated static func performLoad(pkg: DiscoveredPackage,
                                         box: PipelineBox,
                                         recorder: RunRecorder) async -> Bool {
         if box.state().warmPackageID == pkg.id { return true }
-        box.beginLoad(packageID: pkg.id)
+        let generation = box.beginLoad(packageID: pkg.id)
         let footprintBefore = physFootprintBytes()
         recorder.markLoadStarted(LoadMarker(
             candidateID: pkg.id,
@@ -461,54 +561,111 @@ final class HarnessEngine: ObservableObject {
         let loadStart = Date()
         // Build 5: sample phys_footprint THROUGH the load so the
         // load record carries a real peak, not just before/after.
+        // Build 6: the sampler runs until stage 2 settles, so the
+        // recorded peak covers the parallel stage-1 spike AND the
+        // background VAE load.
         let sampler = LoadFootprintSampler()
         sampler.start()
+        let book = LoadTimingBook()
         do {
             let mlConfig = MLModelConfiguration()
             mlConfig.computeUnits = .cpuAndNeuralEngine
-            // Build 5: reduceMemory FALSE — the fix for Build 4's
-            // false "resident" claim. With reduceMemory: true the
-            // vendored loadResources() only prewarms (each model
-            // loads then unloads), so every tap reloaded
-            // TE → UNet → VAE. With false, loadResources() loads
-            // every model and they STAY loaded in the box.
+            // reduceMemory FALSE (Build 5): with true the vendored
+            // loadResources() only prewarms (each model loads then
+            // unloads), so every tap reloaded TE → UNet → VAE.
+            // With false, loaded models STAY loaded in the box.
             let pipeline = try StableDiffusionPipeline(
                 resourcesAt: pkg.url, controlNet: [],
                 configuration: mlConfig, disableSafety: true,
                 reduceMemory: false)
-            try pipeline.loadResources()
-            let loadMs = Date().timeIntervalSince(loadStart) * 1000
-            let footprintAfter = physFootprintBytes()
-            let peakDuringLoad = sampler.stop()
-            let taesd = pkg.hasTAESD
-                ? TAESDPreviewDecoder(packageURL: pkg.url, modelName: pkg.spec.taesdModelName)
-                : nil
+
+            // — Stage 1: TE + UNet in parallel, TAESD alongside —
+            let taesdStart = Date()
+            let taesdTask = Task.detached(priority: .userInitiated) {
+                pkg.hasTAESD
+                    ? TAESDPreviewDecoder(packageURL: pkg.url,
+                                          modelName: pkg.spec.taesdModelName)
+                    : nil
+            }
+            let stage1Start = Date()
+            try pipeline.loadStage1Resources { timing in
+                if let component = LoadComponent.fromVendoredName(timing.component) {
+                    book.record(component, ms: timing.milliseconds)
+                }
+            }
+            let taesd = await taesdTask.value
+            if pkg.hasTAESD {
+                book.record(.taesd, ms: Date().timeIntervalSince(taesdStart) * 1000)
+            }
+            let stage1Ms = Date().timeIntervalSince(stage1Start) * 1000
+
+            // Ready to generate from this line on.
             box.store(pipeline: pipeline, taesd: taesd)
             recorder.clearLoadMarker()
-            recorder.logCell(String(format: "pipeline load OK: %.0f ms, footprint before %d, peak during load %d, after %d bytes (RESIDENT, reduceMemory off)", loadMs, footprintBefore, peakDuringLoad, footprintAfter))
-            // Build 5: the load itself gets a run record, so
-            // runs.csv carries the resident footprint evidence
-            // (peak_footprint_bytes = sampled peak during load,
-            // total_ms = load wall time).
-            recorder.appendRecord(RunRecord(
-                candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
-                promptIndex: -1, prompt: "", seed: 0, steps: 0,
-                runKind: "load", ttfpMs: -1, stepTimesMs: [],
-                taesdDecodeTimesMs: [], previewsDecoded: 0,
-                finalDecodeMs: 0, totalMs: loadMs,
-                peakFootprintBytes: peakDuringLoad,
-                thermalSummary: "", producedImage: false,
-                failure: "resident load (reduceMemory off): footprint "
-                    + "before \(footprintBefore) B, after \(footprintAfter) B"))
+            let footprintStage1 = physFootprintBytes()
+            recorder.logCell(String(format: "pipeline stage 1 OK (ready to generate): %.0f ms [%@], footprint before %d, after stage 1 %d bytes (RESIDENT, reduceMemory off; VAE loading in background)", stage1Ms, book.formatted(), footprintBefore, footprintStage1))
             ContinuedProcessing.load.update(completedUnits: 100, totalUnits: 100,
                                             subtitle: "\(pkg.id) ready")
             ContinuedProcessing.load.finish(success: true)
+
+            // — Stage 2: VAE decoder in the background —
+            if box.beginStage2(generation: generation) {
+                Task.detached(priority: .utility) {
+                    let stage2Start = Date()
+                    var stage2Error: String? = nil
+                    do {
+                        try pipeline.loadStage2Resources { timing in
+                            if let component = LoadComponent.fromVendoredName(timing.component) {
+                                book.record(component, ms: timing.milliseconds)
+                            }
+                        }
+                    } catch {
+                        stage2Error = error.localizedDescription
+                    }
+                    let stage2Ms = Date().timeIntervalSince(stage2Start) * 1000
+                    let totalMs = Date().timeIntervalSince(loadStart) * 1000
+                    let peakDuringLoad = sampler.stop()
+                    let footprintAfter = physFootprintBytes()
+                    // Superseded (package switched / Retry) while
+                    // stage 2 ran: the newer load owns the record.
+                    guard box.finishStage2(generation: generation,
+                                           error: stage2Error) else {
+                        recorder.logCell("stage 2 settled for a superseded \(pkg.id) load — record skipped")
+                        return
+                    }
+                    if let stage2Error {
+                        recorder.logCell("pipeline stage 2 FAILED: \(stage2Error) — pipeline stays warm for generation; the VAE load is retried at first decode")
+                    } else {
+                        recorder.logCell(String(format: "pipeline stage 2 OK (fully resident): %.0f ms [%@], total load %.0f ms, peak footprint %d bytes", stage2Ms, book.formatted(), totalMs, peakDuringLoad))
+                    }
+                    // The load itself gets a run record, so
+                    // runs.csv carries the resident footprint
+                    // evidence (peak_footprint_bytes = sampled
+                    // peak across both stages, total_ms = load
+                    // start → stage 2 settled) plus the Build 6
+                    // stage/component breakdown.
+                    recorder.appendRecord(RunRecord(
+                        candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
+                        promptIndex: -1, prompt: "", seed: 0, steps: 0,
+                        runKind: "load", ttfpMs: -1, stepTimesMs: [],
+                        taesdDecodeTimesMs: [], previewsDecoded: 0,
+                        finalDecodeMs: 0, totalMs: totalMs,
+                        peakFootprintBytes: peakDuringLoad,
+                        thermalSummary: "", producedImage: false,
+                        failure: "staged parallel load (reduceMemory off): stage 1 "
+                            + String(format: "%.0f ms, stage 2 %.0f ms; footprint ", stage1Ms, stage2Ms)
+                            + "before \(footprintBefore) B, after \(footprintAfter) B"
+                            + (stage2Error.map { "; stage 2 FAILED: \($0)" } ?? ""),
+                        loadStage1Ms: stage1Ms, loadStage2Ms: stage2Ms,
+                        loadComponentMs: book.formatted()))
+                }
+            }
             return true
         } catch {
             let loadMs = Date().timeIntervalSince(loadStart) * 1000
             let peakDuringLoad = sampler.stop()
             recorder.clearLoadMarker()
-            recorder.logCell("pipeline load FAILED: \(error.localizedDescription)")
+            recorder.logCell("pipeline load FAILED (stage 1): \(error.localizedDescription)")
             recorder.appendRecord(RunRecord(
                 candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
                 promptIndex: -1, prompt: "", seed: 0, steps: 0,
@@ -517,7 +674,8 @@ final class HarnessEngine: ObservableObject {
                 finalDecodeMs: 0, totalMs: loadMs,
                 peakFootprintBytes: peakDuringLoad,
                 thermalSummary: "", producedImage: false,
-                failure: "pipeline load failed: \(error.localizedDescription)"))
+                failure: "pipeline load failed (stage 1): \(error.localizedDescription)",
+                loadComponentMs: book.formatted()))
             box.failLoad(error.localizedDescription)
             ContinuedProcessing.load.finish(success: false)
             return false

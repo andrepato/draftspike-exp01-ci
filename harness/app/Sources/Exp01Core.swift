@@ -119,12 +119,101 @@ public struct RunRecord: Codable, Equatable {
     /// record at all — the cell runner detects the missing record on
     /// relaunch and writes a "killed" row (see RunRecorder).
     public var failure: String
+    /// Build 6: staged-load breakdown, set on "load" records only
+    /// (-1 / "" on ordinary run records). Stage 1 = text encoder +
+    /// UNet + TAESD loaded in parallel → ready to generate; stage 2
+    /// = VAE decoder (+ optional encoder/control/safety) loaded in
+    /// the background. totalMs stays the whole-load wall time
+    /// (load start → stage 2 settled), so Build 5's ~70 s figure
+    /// and Build 6's are directly comparable.
+    public var loadStage1Ms: Double = -1
+    public var loadStage2Ms: Double = -1
+    /// Per-component load durations, "TextEncoder=…;UNet=…;…", ms,
+    /// in LoadPlan order (LoadTimingBook.formatted()).
+    public var loadComponentMs: String = ""
+
+    // Explicit memberwise initializer (parameter order = property
+    // order, as every call site already uses). It must be written
+    // out because the custom Decodable init below suppresses the
+    // synthesized memberwise one.
+    public init(candidateID: String, cellLabel: String,
+                promptIndex: Int, prompt: String, seed: UInt32,
+                steps: Int, runKind: String, ttfpMs: Double,
+                stepTimesMs: [Double], taesdDecodeTimesMs: [Double],
+                previewsDecoded: Int, finalDecodeMs: Double,
+                totalMs: Double, peakFootprintBytes: Int64,
+                thermalSummary: String, producedImage: Bool,
+                failure: String,
+                loadStage1Ms: Double = -1, loadStage2Ms: Double = -1,
+                loadComponentMs: String = "") {
+        self.candidateID = candidateID
+        self.cellLabel = cellLabel
+        self.promptIndex = promptIndex
+        self.prompt = prompt
+        self.seed = seed
+        self.steps = steps
+        self.runKind = runKind
+        self.ttfpMs = ttfpMs
+        self.stepTimesMs = stepTimesMs
+        self.taesdDecodeTimesMs = taesdDecodeTimesMs
+        self.previewsDecoded = previewsDecoded
+        self.finalDecodeMs = finalDecodeMs
+        self.totalMs = totalMs
+        self.peakFootprintBytes = peakFootprintBytes
+        self.thermalSummary = thermalSummary
+        self.producedImage = producedImage
+        self.failure = failure
+        self.loadStage1Ms = loadStage1Ms
+        self.loadStage2Ms = loadStage2Ms
+        self.loadComponentMs = loadComponentMs
+    }
+
+    // Backward-compatible decoding: runs.json written by Builds
+    // 1–5 has no loadStage*/loadComponentMs keys. The synthesized
+    // decoder would fail the WHOLE file on the missing keys and
+    // RunRecorder would silently drop every prior record, so the
+    // new keys decode as their defaults when absent. (encode(to:)
+    // stays synthesized — it writes all keys, new ones included.)
+    private enum CodingKeys: String, CodingKey {
+        case candidateID, cellLabel, promptIndex, prompt, seed, steps,
+             runKind, ttfpMs, stepTimesMs, taesdDecodeTimesMs,
+             previewsDecoded, finalDecodeMs, totalMs,
+             peakFootprintBytes, thermalSummary, producedImage,
+             failure, loadStage1Ms, loadStage2Ms, loadComponentMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        candidateID = try c.decode(String.self, forKey: .candidateID)
+        cellLabel = try c.decode(String.self, forKey: .cellLabel)
+        promptIndex = try c.decode(Int.self, forKey: .promptIndex)
+        prompt = try c.decode(String.self, forKey: .prompt)
+        seed = try c.decode(UInt32.self, forKey: .seed)
+        steps = try c.decode(Int.self, forKey: .steps)
+        runKind = try c.decode(String.self, forKey: .runKind)
+        ttfpMs = try c.decode(Double.self, forKey: .ttfpMs)
+        stepTimesMs = try c.decode([Double].self, forKey: .stepTimesMs)
+        taesdDecodeTimesMs = try c.decode([Double].self, forKey: .taesdDecodeTimesMs)
+        previewsDecoded = try c.decode(Int.self, forKey: .previewsDecoded)
+        finalDecodeMs = try c.decode(Double.self, forKey: .finalDecodeMs)
+        totalMs = try c.decode(Double.self, forKey: .totalMs)
+        peakFootprintBytes = try c.decode(Int64.self, forKey: .peakFootprintBytes)
+        thermalSummary = try c.decode(String.self, forKey: .thermalSummary)
+        producedImage = try c.decode(Bool.self, forKey: .producedImage)
+        failure = try c.decode(String.self, forKey: .failure)
+        loadStage1Ms = try c.decodeIfPresent(Double.self, forKey: .loadStage1Ms) ?? -1
+        loadStage2Ms = try c.decodeIfPresent(Double.self, forKey: .loadStage2Ms) ?? -1
+        loadComponentMs = try c.decodeIfPresent(String.self, forKey: .loadComponentMs) ?? ""
+    }
 
     public static let csvHeader = [
         "candidate", "cell", "prompt_index", "prompt", "seed", "steps",
         "run_kind", "ttfp_ms", "step_times_ms", "taesd_decode_ms",
         "previews_decoded", "final_decode_ms", "total_ms",
         "peak_footprint_bytes", "thermal", "produced_image", "failure",
+        // Build 6: appended at the END — the 17 Build 1–5 columns
+        // keep their positions, so old readers/parsers are unaffected.
+        "load_stage1_ms", "load_stage2_ms", "load_components_ms",
     ].joined(separator: ",")
 
     public func csvRow() -> String {
@@ -146,6 +235,9 @@ public struct RunRecord: Codable, Equatable {
             String(format: "%.1f", totalMs),
             String(peakFootprintBytes), esc(thermalSummary),
             producedImage ? "1" : "0", esc(failure),
+            String(format: "%.1f", loadStage1Ms),
+            String(format: "%.1f", loadStage2Ms),
+            esc(loadComponentMs),
         ].joined(separator: ",")
     }
 }
@@ -539,6 +631,133 @@ public struct LoadMarker: Codable, Equatable {
                 + "left at relaunch; jetsam during loadResources/ANE compile "
                 + "suspected) — candidate \(candidateID) load started \(startedAt), "
                 + "footprint before load \(footprintBeforeBytes) bytes")
+    }
+}
+
+// MARK: - Staged parallel load plan (Build 6)
+//
+// Build 5's warm-up loaded text encoder → UNet → VAE strictly
+// sequentially through the vendored loadResources(): ~70 s on
+// André's iPhone 13 before the app was ready. Build 6 loads in
+// two stages, components in PARALLEL within a stage:
+//
+//   Stage 1 (app reports ready-to-generate when it lands):
+//     text encoder + UNet (+ TAESD preview decoder, loaded by the
+//     harness alongside) — everything generation needs to START.
+//   Stage 2 (background, starts the moment stage 1 lands):
+//     VAE decoder (+ VAE encoder / ControlNet / safety checker
+//     when a package carries them). The VAE is only used at final
+//     decode; a Generate tapped before stage 2 lands WAITS for it
+//     (the decoder's ManagedMLModel serialises the wait) — it
+//     never fails for a not-yet-loaded VAE.
+//
+// Concurrency limit, deliberate: stage 1 runs at most the two big
+// pipeline models (305 MB text encoder + 623 MB UNet on disk)
+// plus the 2.5 MB TAESD concurrently — the VAE's load transient
+// does NOT stack onto stage 1's peak, which is the peak that
+// matters on the 4 GB iPhone 13. The LoadFootprintSampler still
+// records the true peak across both stages in the load record.
+//
+// The policy lives here, Foundation-only, so the host tests pin
+// it; the vendored pipeline's loadStage1Resources() /
+// loadStage2Resources() implement exactly this split, and the
+// harness adds TAESD to stage 1 per stage1(hasTAESD:).
+
+public enum LoadComponent: String, Equatable, CaseIterable {
+    case textEncoder, unet, taesd, vaeDecoder, vaeEncoder, controlNet, safetyChecker
+
+    /// Display/record label — identical to the names the vendored
+    /// pipeline reports in its load callbacks.
+    public var label: String {
+        switch self {
+        case .textEncoder: return "TextEncoder"
+        case .unet: return "UNet"
+        case .taesd: return "TAESD"
+        case .vaeDecoder: return "VAEDecoder"
+        case .vaeEncoder: return "VAEEncoder"
+        case .controlNet: return "ControlNet"
+        case .safetyChecker: return "SafetyChecker"
+        }
+    }
+
+    public static func fromVendoredName(_ name: String) -> LoadComponent? {
+        allCases.first { $0.label == name }
+    }
+
+    /// Canonical order for records/logs: stage 1 first, then
+    /// stage 2, each in plan order.
+    public static let canonicalOrder: [LoadComponent] = [
+        .textEncoder, .unet, .taesd, .vaeDecoder, .vaeEncoder,
+        .controlNet, .safetyChecker,
+    ]
+}
+
+public enum LoadPlan {
+    /// Stage 1: everything needed to START generating.
+    public static func stage1(hasTAESD: Bool) -> [LoadComponent] {
+        var components: [LoadComponent] = [.textEncoder, .unet]
+        if hasTAESD { components.append(.taesd) }
+        return components
+    }
+
+    /// Stage 2: the final-decode path plus optional components a
+    /// package may carry. The VAE decoder always exists (package
+    /// discovery requires it); the rest follow the package.
+    public static func stage2(hasVAEEncoder: Bool,
+                              hasControlNet: Bool,
+                              hasSafetyChecker: Bool) -> [LoadComponent] {
+        var components: [LoadComponent] = [.vaeDecoder]
+        if hasVAEEncoder { components.append(.vaeEncoder) }
+        if hasControlNet { components.append(.controlNet) }
+        if hasSafetyChecker { components.append(.safetyChecker) }
+        return components
+    }
+}
+
+/// Thread-safe collector for per-component load durations. The
+/// parallel loader reports from arbitrary threads (the vendored
+/// callback contract), so every access is lock-guarded; the host
+/// tests hammer it concurrently. Last write wins per component —
+/// a component is loaded once per load, so a duplicate report
+/// would be a re-measure, not a second load.
+public final class LoadTimingBook {
+    private var entries: [LoadComponent: Double] = [:]
+    private let lock = NSLock()
+
+    public init() {}
+
+    public func record(_ component: LoadComponent, ms: Double) {
+        lock.lock(); entries[component] = ms; lock.unlock()
+    }
+
+    public func ms(for component: LoadComponent) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        return entries[component]
+    }
+
+    /// Components recorded so far, in canonical (plan) order.
+    public var recordedComponents: [LoadComponent] {
+        lock.lock(); defer { lock.unlock() }
+        return LoadComponent.canonicalOrder.filter { entries[$0] != nil }
+    }
+
+    /// Sum of the recorded component durations. For a parallel
+    /// stage this EXCEEDS the stage wall time — the difference is
+    /// the overlap the parallel load bought.
+    public func sumMs() -> Double {
+        lock.lock(); defer { lock.unlock() }
+        return entries.values.reduce(0, +)
+    }
+
+    /// "TextEncoder=…;UNet=…;TAESD=…;VAEDecoder=…" (ms, 1 decimal),
+    /// canonical order — the load_components_ms CSV field.
+    public func formatted() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return LoadComponent.canonicalOrder.compactMap { component in
+            entries[component].map {
+                "\(component.label)=\(String(format: "%.1f", $0))"
+            }
+        }.joined(separator: ";")
     }
 }
 

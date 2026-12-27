@@ -19,3 +19,12 @@
   Apple's batch-1 UNet support (guidance < 1 path), which the A1
   anchor package (batch-1 UNet) requires. Apple main + this patch is
   the combination the A1 publisher documents.
+- Build 6 addition (2026-12-27, DraftSpike fork, in
+  pipeline/StableDiffusionPipeline.swift only): staged parallel
+  resource loading — `ComponentLoadTiming`,
+  `loadStage1Resources(onComponentLoaded:)` (text encoder + UNet
+  concurrently), `loadStage2Resources(onComponentLoaded:)` (VAE
+  decoder + optional components concurrently), and an explicit
+  `decoder.loadResources()` at the top of `decodeToImages` so a
+  generation reaching decode before stage 2 lands waits for the
+  VAE instead of failing. Upstream `loadResources()` is untouched.

@@ -38,6 +38,23 @@ public enum PipelineError: String, Swift.Error {
     case errorCreatingPreview
 }
 
+/// One pipeline component's measured load duration, reported by
+/// the staged parallel loaders (Build 6, DraftSpike fork — see
+/// loadStage1Resources / loadStage2Resources).
+@available(iOS 16.2, macOS 13.1, *)
+public struct ComponentLoadTiming {
+    /// Component name: "TextEncoder", "UNet", "VAEDecoder",
+    /// "VAEEncoder", "ControlNet" or "SafetyChecker".
+    public let component: String
+    /// Wall time of that component's loadResources(), ms.
+    public let milliseconds: Double
+
+    public init(component: String, milliseconds: Double) {
+        self.component = component
+        self.milliseconds = milliseconds
+    }
+}
+
 @available(iOS 16.2, macOS 13.1, *)
 public protocol StableDiffusionPipelineProtocol: ResourceManaging {
     var canSafetyCheck: Bool { get }
@@ -190,6 +207,109 @@ public struct StableDiffusionPipeline: StableDiffusionPipelineProtocol {
         encoder?.unloadResources()
         controlNet?.unloadResources()
         safetyChecker?.unloadResources()
+    }
+
+    // MARK: - Build 6 (DraftSpike fork): staged parallel loading
+    //
+    // Upstream loadResources() loads every component strictly
+    // sequentially (UNet → text encoder → decoder → …): ~70 s of
+    // warm-up on an iPhone 13 for the SD-Turbo packages. The
+    // components are independent ManagedMLModels (each with its
+    // own serial queue), so loading DIFFERENT components
+    // concurrently is safe and overlaps disk I/O and model
+    // compilation.
+    //
+    // The load is split in two stages (policy pinned host-side in
+    // the harness's LoadPlan):
+    //   Stage 1 — text encoder + UNet: everything generateImages()
+    //             needs to start denoising. When this returns, the
+    //             pipeline is ready to generate.
+    //   Stage 2 — VAE decoder (+ VAE encoder / ControlNet /
+    //             safety checker when present): only needed at
+    //             final decode. Meant to run in the background
+    //             right after stage 1; decodeToImages() loads the
+    //             decoder explicitly first, so a generation that
+    //             reaches decode before stage 2 lands WAITS for
+    //             the VAE (ManagedMLModel serialises the wait on
+    //             its queue) instead of failing.
+
+    /// Load stage 1 (text encoder + UNet) in parallel.
+    /// - Parameter onComponentLoaded: invoked from an arbitrary
+    ///   thread as each component finishes loading; must be
+    ///   thread-safe. Not invoked for a component whose load threw.
+    public func loadStage1Resources(
+        onComponentLoaded: ((ComponentLoadTiming) -> Void)? = nil
+    ) throws {
+        try loadComponentsInParallel([
+            ("TextEncoder", { try textEncoder.loadResources() }),
+            ("UNet", { try unet.loadResources() }),
+        ], onComponentLoaded: onComponentLoaded)
+    }
+
+    /// Load stage 2 (VAE decoder + optional components) in
+    /// parallel. Safe to run concurrently with generation: the
+    /// decoder's ManagedMLModel queue serialises against decode.
+    public func loadStage2Resources(
+        onComponentLoaded: ((ComponentLoadTiming) -> Void)? = nil
+    ) throws {
+        var components: [(String, () throws -> Void)] = [
+            ("VAEDecoder", { try decoder.loadResources() }),
+        ]
+        if let encoder {
+            components.append(("VAEEncoder", { try encoder.loadResources() }))
+        }
+        if let controlNet {
+            components.append(("ControlNet", { try controlNet.loadResources() }))
+        }
+        if let safetyChecker {
+            components.append(("SafetyChecker", { try safetyChecker.loadResources() }))
+        }
+        try loadComponentsInParallel(components,
+                                     onComponentLoaded: onComponentLoaded)
+    }
+
+    /// Load the given components concurrently, reporting each
+    /// one's duration. All components are attempted even if one
+    /// throws; the first error is rethrown at the end (models that
+    /// did load stay loaded — ManagedMLModel.loadResources() is
+    /// idempotent, so a retry only pays for what is missing).
+    private func loadComponentsInParallel(
+        _ components: [(name: String, load: () throws -> Void)],
+        onComponentLoaded: ((ComponentLoadTiming) -> Void)?
+    ) throws {
+        guard !components.isEmpty else { return }
+        if components.count == 1 {
+            let start = Date()
+            try components[0].load()
+            onComponentLoaded?(ComponentLoadTiming(
+                component: components[0].name,
+                milliseconds: Date().timeIntervalSince(start) * 1000))
+            return
+        }
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "draftspike.parallel-component-load",
+                                  attributes: .concurrent)
+        let errorLock = NSLock()
+        var firstError: Error?
+        for component in components {
+            group.enter()
+            queue.async {
+                let start = Date()
+                do {
+                    try component.load()
+                    onComponentLoaded?(ComponentLoadTiming(
+                        component: component.name,
+                        milliseconds: Date().timeIntervalSince(start) * 1000))
+                } catch {
+                    errorLock.lock()
+                    if firstError == nil { firstError = error }
+                    errorLock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.wait()
+        if let firstError { throw firstError }
     }
 
     // Prewarm resources one at a time
@@ -383,6 +503,14 @@ public struct StableDiffusionPipeline: StableDiffusionPipelineProtocol {
     }
 
     public func decodeToImages(_ latents: [MLShapedArray<Float32>], configuration config: Configuration) throws -> [CGImage?] {
+        // Build 6 (DraftSpike fork): with staged loading the VAE
+        // decoder may still be loading in the background when the
+        // first generation reaches decode. Load it explicitly
+        // first: ManagedMLModel serialises on its queue, so this
+        // WAITS for an in-flight stage-2 load (and no-ops when the
+        // decoder is already resident) — generation never fails
+        // for a not-yet-loaded VAE.
+        try decoder.loadResources()
         let images = try decoder.decode(latents, scaleFactor: config.decoderScaleFactor)
         if reduceMemory {
             decoder.unloadResources()
