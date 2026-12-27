@@ -3,6 +3,25 @@ import CoreML
 import StableDiffusion
 import UIKit
 
+/// Experiment 01 harness engine — Build 5.
+///
+/// Build 5 changes (André's order 2026-12-27, after the Build 4
+/// A1 crash was proven from the retrieved crash log):
+///  - TAESD preview conversion honours the model's declared
+///    Float16 output (see TAESDPreview.swift / TAESDConversion).
+///  - The pre-warm is now GENUINELY resident: Build 4 loaded with
+///    reduceMemory: true, whose loadResources() only prewarms
+///    (load → unload per model), so every tap reloaded
+///    TE → UNet → VAE. Build 5 loads with reduceMemory: false —
+///    the models stay loaded in PipelineBox — and every load
+///    appends a "load" RunRecord carrying the load wall time and
+///    the peak phys_footprint sampled DURING the load, so the
+///    resident footprint on the 4 GB iPhone 13 is measured, not
+///    assumed.
+///  - The app ships with the Increased Memory Limit entitlement
+///    (App ID capability + regenerated profile), so the resident
+///    load runs against the raised per-process ceiling.
+///
 /// Experiment 01 harness engine — Build 4.
 ///
 /// Build 3's fatal shape: the pipeline was loaded ON TAP inside
@@ -284,6 +303,41 @@ final class HarnessEngine: ObservableObject {
         return kr == KERN_SUCCESS ? Int64(info.phys_footprint) : -1
     }
 
+    /// Build 5: samples phys_footprint while loadResources() runs
+    /// (the reviews flagged that Build 4 had NO load-time peak
+    /// sampling, so a killed load could never prove memory was the
+    /// cause). The peak lands in the load RunRecord's
+    /// peakFootprintBytes — the resident-footprint evidence for
+    /// the 4 GB iPhone 13.
+    private final class LoadFootprintSampler {
+        private var peak: Int64 = 0
+        private var running = false
+        private let lock = NSLock()
+        func start() {
+            lock.lock(); running = true; lock.unlock()
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                while true {
+                    guard let self else { return }
+                    self.lock.lock()
+                    let go = self.running
+                    self.lock.unlock()
+                    if !go { return }
+                    let fp = HarnessEngine.physFootprintBytes()
+                    self.lock.lock()
+                    if fp > self.peak { self.peak = fp }
+                    self.lock.unlock()
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+        }
+        func stop() -> Int64 {
+            lock.lock(); running = false
+            let p = peak
+            lock.unlock()
+            return p
+        }
+    }
+
     private final class RunSamplers {
         var peakFootprint: Int64 = 0
         var thermalSamples: [String] = []
@@ -405,29 +459,65 @@ final class HarnessEngine: ObservableObject {
             return (active: s.loading, finished: s.warmPackageID == pkg.id)
         }
         let loadStart = Date()
+        // Build 5: sample phys_footprint THROUGH the load so the
+        // load record carries a real peak, not just before/after.
+        let sampler = LoadFootprintSampler()
+        sampler.start()
         do {
             let mlConfig = MLModelConfiguration()
             mlConfig.computeUnits = .cpuAndNeuralEngine
+            // Build 5: reduceMemory FALSE — the fix for Build 4's
+            // false "resident" claim. With reduceMemory: true the
+            // vendored loadResources() only prewarms (each model
+            // loads then unloads), so every tap reloaded
+            // TE → UNet → VAE. With false, loadResources() loads
+            // every model and they STAY loaded in the box.
             let pipeline = try StableDiffusionPipeline(
                 resourcesAt: pkg.url, controlNet: [],
                 configuration: mlConfig, disableSafety: true,
-                reduceMemory: true)
+                reduceMemory: false)
             try pipeline.loadResources()
             let loadMs = Date().timeIntervalSince(loadStart) * 1000
             let footprintAfter = physFootprintBytes()
+            let peakDuringLoad = sampler.stop()
             let taesd = pkg.hasTAESD
                 ? TAESDPreviewDecoder(packageURL: pkg.url, modelName: pkg.spec.taesdModelName)
                 : nil
             box.store(pipeline: pipeline, taesd: taesd)
             recorder.clearLoadMarker()
-            recorder.logCell(String(format: "pipeline load OK: %.0f ms, footprint before %d, after %d bytes (pre-warm, kept resident)", loadMs, footprintBefore, footprintAfter))
+            recorder.logCell(String(format: "pipeline load OK: %.0f ms, footprint before %d, peak during load %d, after %d bytes (RESIDENT, reduceMemory off)", loadMs, footprintBefore, peakDuringLoad, footprintAfter))
+            // Build 5: the load itself gets a run record, so
+            // runs.csv carries the resident footprint evidence
+            // (peak_footprint_bytes = sampled peak during load,
+            // total_ms = load wall time).
+            recorder.appendRecord(RunRecord(
+                candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
+                promptIndex: -1, prompt: "", seed: 0, steps: 0,
+                runKind: "load", ttfpMs: -1, stepTimesMs: [],
+                taesdDecodeTimesMs: [], previewsDecoded: 0,
+                finalDecodeMs: 0, totalMs: loadMs,
+                peakFootprintBytes: peakDuringLoad,
+                thermalSummary: "", producedImage: false,
+                failure: "resident load (reduceMemory off): footprint "
+                    + "before \(footprintBefore) B, after \(footprintAfter) B"))
             ContinuedProcessing.load.update(completedUnits: 100, totalUnits: 100,
                                             subtitle: "\(pkg.id) ready")
             ContinuedProcessing.load.finish(success: true)
             return true
         } catch {
+            let loadMs = Date().timeIntervalSince(loadStart) * 1000
+            let peakDuringLoad = sampler.stop()
             recorder.clearLoadMarker()
             recorder.logCell("pipeline load FAILED: \(error.localizedDescription)")
+            recorder.appendRecord(RunRecord(
+                candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
+                promptIndex: -1, prompt: "", seed: 0, steps: 0,
+                runKind: "load-failed", ttfpMs: -1, stepTimesMs: [],
+                taesdDecodeTimesMs: [], previewsDecoded: 0,
+                finalDecodeMs: 0, totalMs: loadMs,
+                peakFootprintBytes: peakDuringLoad,
+                thermalSummary: "", producedImage: false,
+                failure: "pipeline load failed: \(error.localizedDescription)"))
             box.failLoad(error.localizedDescription)
             ContinuedProcessing.load.finish(success: false)
             return false

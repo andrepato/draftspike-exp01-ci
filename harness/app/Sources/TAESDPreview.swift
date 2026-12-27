@@ -38,27 +38,38 @@ final class TAESDPreviewDecoder {
     }
 
     /// [1,3,H,W] float in [-1,1] -> CGImage (RGB, 8-bit).
+    ///
+    /// Build 5 fix (the proven Build 4 crash): the buffer is read
+    /// at the array's DECLARED element type — both bundled TAESD
+    /// models output Float16, and the old code bound the pointer
+    /// as Float32, reading up to 2x the buffer (EXC_BAD_ACCESS in
+    /// this function, crashlog 2026-12-27). Exactly
+    /// count * bytesPerElement bytes are copied out of the
+    /// MLMultiArray, converted by TAESDConversion (Exp01Core,
+    /// host-tested), and every strided index is bounds-checked
+    /// there. An unexpected data type or a short buffer is a nil
+    /// (failed preview), never a crash.
     static func cgImage(from array: MLMultiArray) -> CGImage? {
         let shape = array.shape.map { $0.intValue }
         guard shape.count == 4, shape[1] == 3 else { return nil }
         let height = shape[2], width = shape[3]
         let strides = array.strides.map { $0.intValue }
-        var bytes = [UInt8](repeating: 0, count: width * height * 4)
-        // MLMultiArray strides are in elements; dataPointer is the
-        // base of the (possibly non-contiguous) float32 buffer.
-        let base = array.dataPointer.bindMemory(
-            to: Float32.self, capacity: array.count)
-        for y in 0..<height {
-            for x in 0..<width {
-                let o = (y * width + x) * 4
-                for c in 0..<3 {
-                    let idx = c * strides[1] + y * strides[2] + x * strides[3]
-                    let v = (base[idx] + 1) * 0.5
-                    bytes[o + c] = UInt8(max(0, min(255, (v * 255).rounded())))
-                }
-                bytes[o + 3] = 255
-            }
+        let elementType: TAESDElementType
+        switch array.dataType {
+        case .float16: elementType = .float16
+        case .float32: elementType = .float32
+        case .double: elementType = .float64
+        default: return nil
         }
+        let byteCount = TAESDConversion.byteCount(
+            elementCount: array.count, type: elementType)
+        let raw = Data(bytes: array.dataPointer, count: byteCount)
+        guard let values = TAESDConversion.values(
+                fromBytes: [UInt8](raw), type: elementType,
+                count: array.count),
+              let bytes = TAESDConversion.rgbaBytes(
+                values: values, shape: shape, strides: strides)
+        else { return nil }
         let data = Data(bytes)
         guard let provider = CGDataProvider(data: data as CFData),
               let image = CGImage(

@@ -275,5 +275,79 @@ check(ProgressiveSharpness.blurRadius(step: 99, totalSteps: 4)
       == ProgressiveSharpness.blurRadius(step: 4, totalSteps: 4),
       "sharpness: out-of-range step clamps")
 
+// Build 5: TAESD conversion honours the declared element type.
+// The Build 4 code bound the TAESD output buffer as Float32 while
+// both bundled models (A1 384, A2 256) declare Float16 — reading
+// 2x the buffer, EXC_BAD_ACCESS in cgImage(from:) on André's
+// first Build 4 demo run (crashlog 2026-12-27). These checks pin
+// the arithmetic the old code got wrong: they fail if the reader
+// ever again assumes Float32 for a Float16 array.
+check(TAESDElementType.float16.bytesPerElement == 2
+      && TAESDElementType.float32.bytesPerElement == 4
+      && TAESDElementType.float64.bytesPerElement == 8,
+      "TAESD element sizes: f16=2, f32=4, f64=8")
+check(TAESDConversion.byteCount(elementCount: 3 * 384 * 384, type: .float16) == 884_736,
+      "A1 TAESD output buffer is 884736 bytes as Float16")
+check(TAESDConversion.byteCount(elementCount: 3 * 384 * 384, type: .float32) == 1_769_472,
+      "the old Float32 bind would have touched 1769472 bytes (2x the A1 buffer)")
+check(TAESDConversion.byteCount(elementCount: 3 * 256 * 256, type: .float16) == 393_216,
+      "A2 TAESD output buffer is 393216 bytes as Float16")
+
+// Half -> single conversion vectors (exact).
+check(TAESDConversion.float16ToFloat32(0x3C00) == 1.0, "f16 0x3C00 == 1.0")
+check(TAESDConversion.float16ToFloat32(0xC000) == -2.0, "f16 0xC000 == -2.0")
+check(TAESDConversion.float16ToFloat32(0x0000) == 0
+      && TAESDConversion.float16ToFloat32(0x8000) == 0
+      && TAESDConversion.float16ToFloat32(0x8000).sign == .minus,
+      "f16 signed zeros")
+check(TAESDConversion.float16ToFloat32(0x7C00) == .infinity
+      && TAESDConversion.float16ToFloat32(0xFC00) == -.infinity,
+      "f16 infinities")
+check(TAESDConversion.float16ToFloat32(0x7E00).isNaN, "f16 NaN stays NaN")
+check(TAESDConversion.float16ToFloat32(0x0001) == Float32(sign: .plus, exponent: -24, significand: 1),
+      "f16 smallest subnormal == 2^-24")
+check(abs(TAESDConversion.float16ToFloat32(0x3555) - 0.333251953125) < 1e-9,
+      "f16 0x3555 == 0.333251953125")
+
+// Decoding raw bytes: correct at the declared size, refused when
+// the buffer is short — never read past what the model produced.
+func halfBytes(_ halves: [UInt16]) -> [UInt8] {
+    halves.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
+}
+// Synthetic A-shaped frame: 1x3x2x2, channel planes c0=+1, c1=-1, c2=0.
+let syntheticHalves: [UInt16] = [UInt16](repeating: 0x3C00, count: 4)
+    + [UInt16](repeating: 0xBC00, count: 4)
+    + [UInt16](repeating: 0x0000, count: 4)
+let syntheticBytes = halfBytes(syntheticHalves)
+let decoded16 = TAESDConversion.values(fromBytes: syntheticBytes, type: .float16, count: 12)
+check(decoded16 != nil && decoded16!.count == 12
+      && decoded16![0] == 1.0 && decoded16![4] == -1.0 && decoded16![8] == 0,
+      "Float16 bytes decode to the right values at 2 bytes/element")
+check(TAESDConversion.values(fromBytes: syntheticBytes, type: .float32, count: 12) == nil,
+      "the same 24 bytes REFUSE a Float32 decode of 12 elements (needs 48) — the old path read them anyway")
+check(TAESDConversion.values(fromBytes: Array(syntheticBytes.dropLast(2)), type: .float16, count: 12) == nil,
+      "a buffer 2 bytes short is refused, not read past")
+let f32Bytes: [UInt8] = [0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0xBF] // 1.0, -0.5
+check(TAESDConversion.values(fromBytes: f32Bytes, type: .float32, count: 2) == [1.0, -0.5],
+      "Float32 bytes still decode correctly")
+
+// End-to-end pixel conversion through the strides, bounds-checked.
+let rgba = decoded16.flatMap {
+    TAESDConversion.rgbaBytes(values: $0, shape: [1, 3, 2, 2], strides: [12, 4, 2, 1])
+}
+check(rgba != nil && rgba!.count == 16
+      && rgba![0] == 255 && rgba![1] == 0 && rgba![2] == 128 && rgba![3] == 255,
+      "RGBA: +1 -> 255, -1 -> 0, 0 -> 128, alpha 255")
+check(rgba != nil && (0..<4).allSatisfy {
+        rgba![$0 * 4] == 255 && rgba![$0 * 4 + 1] == 0 && rgba![$0 * 4 + 2] == 128
+      },
+      "RGBA: every pixel of the synthetic frame matches")
+check(TAESDConversion.rgbaBytes(values: decoded16!, shape: [1, 3, 2, 2],
+                                strides: [12, 4, 2, 99]) == nil,
+      "an out-of-range stride index is a nil, not a crash")
+check(TAESDConversion.rgbaBytes(values: decoded16!, shape: [1, 4, 2, 2],
+                                strides: [16, 4, 2, 1]) == nil,
+      "a non-3-channel shape is refused")
+
 print(failures == 0 ? "ALL HOST TESTS PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

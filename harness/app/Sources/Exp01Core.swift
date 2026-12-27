@@ -585,6 +585,127 @@ public enum ProgressiveSharpness {
     }
 }
 
+// MARK: - TAESD pixel conversion (Build 5 — the proven crash fix)
+//
+// Build 4's TAESDPreviewDecoder.cgImage bound the TAESD model's
+// MLMultiArray output as Float32 unconditionally. Both bundled
+// TAESD models declare a Float16 output (A1: 1x3x384x384, A2:
+// 1x3x256x256), so the Float32 bind read up to 2x the buffer the
+// model produced — EXC_BAD_ACCESS on the first preview decode of
+// André's first Build 4 demo run (crashlog 2026-12-27,
+// symbolicated to TAESDPreviewDecoder.cgImage(from:)).
+//
+// The conversion now lives here, Foundation-only, driven by the
+// array's DECLARED element type: bytes are consumed at the
+// declared element size, an undersized buffer is a nil (never a
+// read past it), and every strided index is bounds-checked
+// against the element count.
+
+public enum TAESDElementType: Equatable {
+    case float16, float32, float64
+
+    public var bytesPerElement: Int {
+        switch self {
+        case .float16: return 2
+        case .float32: return 4
+        case .float64: return 8
+        }
+    }
+}
+
+public enum TAESDConversion {
+    /// Bytes a reader may touch for `count` elements of `type` —
+    /// the ONLY byte count a correct reader ever needs.
+    public static func byteCount(elementCount: Int, type: TAESDElementType) -> Int {
+        elementCount * type.bytesPerElement
+    }
+
+    /// IEEE 754 half -> single. Exact for every half value
+    /// (scaling by powers of two; subnormals included).
+    public static func float16ToFloat32(_ bits: UInt16) -> Float32 {
+        let negative = (bits & 0x8000) != 0
+        let exponent = Int((bits >> 10) & 0x1F)
+        let fraction = bits & 0x03FF
+        let magnitude: Float32
+        if exponent == 0x1F {
+            magnitude = fraction == 0 ? .infinity : .nan
+        } else if exponent == 0 {
+            // Subnormal (or zero): value = fraction * 2^-24.
+            magnitude = Float32(fraction) * Float32(sign: .plus, exponent: -24, significand: 1)
+        } else {
+            // (1 + fraction/1024) * 2^(exponent-15)
+            let significand = 1 + Float32(fraction) / 1024
+            magnitude = significand * Float32(sign: .plus, exponent: exponent - 15, significand: 1)
+        }
+        return negative ? -magnitude : magnitude
+    }
+
+    /// Decode `count` elements from raw little-endian bytes at the
+    /// declared element size. Returns nil when the buffer holds
+    /// fewer bytes than count * bytesPerElement — the caller must
+    /// never read past the buffer the model actually produced.
+    public static func values(fromBytes bytes: [UInt8],
+                              type: TAESDElementType,
+                              count: Int) -> [Float32]? {
+        guard count >= 0,
+              bytes.count >= byteCount(elementCount: count, type: type)
+        else { return nil }
+        var out: [Float32] = []
+        out.reserveCapacity(count)
+        switch type {
+        case .float16:
+            for i in 0..<count {
+                let bits = UInt16(bytes[2 * i])
+                    | (UInt16(bytes[2 * i + 1]) << 8)
+                out.append(float16ToFloat32(bits))
+            }
+        case .float32:
+            for i in 0..<count {
+                let bits = UInt32(bytes[4 * i])
+                    | (UInt32(bytes[4 * i + 1]) << 8)
+                    | (UInt32(bytes[4 * i + 2]) << 16)
+                    | (UInt32(bytes[4 * i + 3]) << 24)
+                out.append(Float32(bitPattern: bits))
+            }
+        case .float64:
+            for i in 0..<count {
+                var bits: UInt64 = 0
+                for b in 0..<8 { bits |= UInt64(bytes[8 * i + b]) << (8 * b) }
+                out.append(Float32(Float64(bitPattern: bits)))
+            }
+        }
+        return out
+    }
+
+    /// [1,3,H,W] values in [-1,1] -> RGBA bytes, indexing through
+    /// the array's element strides with every index bounds-checked
+    /// against values.count. nil on any out-of-range index or a
+    /// bad shape — a malformed array is a failed preview, never a
+    /// crash.
+    public static func rgbaBytes(values: [Float32],
+                                 shape: [Int],
+                                 strides: [Int]) -> [UInt8]? {
+        guard shape.count == 4, shape[1] == 3, strides.count == 4
+        else { return nil }
+        let height = shape[2], width = shape[3]
+        guard width > 0, height > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let o = (y * width + x) * 4
+                for c in 0..<3 {
+                    let idx = c * strides[1] + y * strides[2] + x * strides[3]
+                    guard idx >= 0, idx < values.count else { return nil }
+                    let v = (values[idx] + 1) * 0.5
+                    bytes[o + c] = UInt8(max(0, min(255, (v * 255).rounded())))
+                }
+                bytes[o + 3] = 255
+            }
+        }
+        return bytes
+    }
+}
+
 // MARK: - Thermal timeline summary
 
 public enum ThermalSummary {
