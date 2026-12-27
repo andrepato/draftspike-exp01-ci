@@ -669,3 +669,54 @@ SHIP — BLOCKED at two independent steps, nothing improvised:
 $0 spent. No IPA built, nothing uploaded — Build 5 is NOT in
 TestFlight yet; it is held on (1) a macos-26 CI runner and
 (2) André's portal capability toggle.
+
+**SHIP COMPLETED 2026-12-27 (evening) — Build 5 IS in
+TestFlight.** Both blocks cleared the same day:
+
+- **Entitlement.** André enabled Increased Memory Limit in the
+  developer portal (16:41-16:44 WET, his fresh 2FA; verified by
+  reopening the App ID — checkbox checked). API read-back:
+  bundleIdCapabilities = [IN_APP_PURCHASE,
+  INCREASED_MEMORY_LIMIT]. Old profile 75Y3PW22Q2 went INVALID
+  as expected; deleted via API, regenerated via asc_harness.py
+  create-profile -> **new profile WB4VFHLT34** (UUID
+  0e0c1a73-ffe3-4c0c-a7f2-d75284414fd0), ACTIVE. Decoded profile
+  entitlements include
+  com.apple.developer.kernel.increased-memory-limit = true and
+  application-identifier
+  S653V383ND.com.andrepato.draftspike-harness.
+- **CI.** Run 52139236299 also cancelled at 15m1s queued (4th
+  consecutive capacity cancellation). Fresh dispatch
+  **52141117233** acquired a macos-26 runner in ~1 min and went
+  GREEN (all steps incl. artifact upload). Artifact downloaded
+  to exp01-artifacts/harness-52141117233/.
+- **Prepare** (prepare_harness.py 5 harness-52141117233): all
+  plist/DT checks ok (DTSDKName iphoneos26.5, DTXcode 2660);
+  packages re-verified — A1: 22 files, 1,074,717,064 B;
+  A2: 22 files, 1,074,714,679 B; total 44 files,
+  2,149,431,743 B — byte-identical to Build 4.
+- **Sign**: zsign ONCE, no -e, new profile. **Entitlement
+  verified inside the finished IPA** (Payload only, 84
+  entries): embedded profile UUID 0e0c1a73-…,
+  com.apple.developer.kernel.increased-memory-limit = **True**,
+  CFBundleVersion 5. IPA `DraftSpikeHarness-5.ipa` —
+  **2,048,998,069 B**.
+- **Upload**: buildUpload fe1ee585-9dd0-4f57-9db6-b1f787f8254b,
+  31 chunk operations, commit 200, assetDeliveryState COMPLETE,
+  zero errors/warnings.
+- **VALID**: build id fe1ee585-9dd0-4f57-9db6-b1f787f8254b,
+  version 1.0 (5), uploaded 2026-12-27, processingState
+  **VALID**, usesNonExemptEncryption=false (finalize PATCH 409
+  "already set", as on Builds 1-4), **TestFlight expiry
+  2027-03-27**. Assigned to Internal Testers (204, group
+  fb283a29); buildBetaDetail internalBuildState =
+  **IN_BETA_TESTING**; André's tester record **INSTALLED**.
+
+**André's device steps**: update DraftSpikeHarness to Build 5
+in TestFlight -> open the app (warm-up loads A1 and it now
+STAYS resident) -> Live demo, your own prompt -> Generate: the
+TAESD previews must now render (the Build 4 crash was in that
+exact decode) and sharpen step by step -> Export results (.zip)
+and drop it in chat: the LOAD-A1 row in runs.csv
+(peak_footprint_bytes during the resident load) is the
+footprint proof on the 4 GB iPhone 13.
