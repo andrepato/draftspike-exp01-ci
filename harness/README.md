@@ -48,4 +48,8 @@ iOS compile is the macOS CI build (`ci/build-harness.yml`).
    (conversion artifact `TAESDDecoder384.mlmodelc`).
 3. Run cell A1-4steps first (the anchor): expect ≈2.2 s/image class
    numbers if the package + LCM wiring are right.
-4. Share `exp01-results/runs.csv` + the PNG folders back for scoring.
+4. Tap **Export results (.zip)** in the app and share the archive
+   back for scoring — it zips the entire `exp01-results/` folder
+   (runs.csv, runs.json, every run's PNGs) into
+   `draftspike-results-<date>.zip`. Works from a cold launch; with
+   nothing recorded yet it says so instead of making an empty zip.

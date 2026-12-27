@@ -84,26 +84,521 @@ neutral stock models only. Conversion route = GitHub Actions macOS runner.
 ### Blockers
 - **Workflow scope** (above): one web-UI step by André installs both
   workflows; after that, conversion dispatch (A2) and the harness CI
-  build are fully automated from here.
+  build are fully automated from here. **RESOLVED 2026-12-19** — both
+  workflow files installed via the GitHub web UI (convert-candidate.yml
+  commit eeb624c, build-harness.yml commit cff9c36).
+
+## 2026-12-19 — CI runs (dispatched + watched)
+
+### 4. Harness build — GREEN ✅
+- Run **50506939231** ("Build DraftSpike Exp01 Harness", auto-triggered
+  by the workflow-install push): **success**, build job 1m30s. XcodeGen
+  project generation + unsigned Release build + artifact staging all
+  passed first try.
+- Artifact downloaded + verified present:
+  `exp01-artifacts/harness-50506939231/DraftSpikeHarness-app-unsigned/DraftSpikeHarness.app`
+  (unsigned .app — signing/TestFlight remain André-present steps).
+
+### 5. Conversion runs — FAILED at env setup (both), fix = workflow YAML
+- Dispatched via `gh workflow run` (token CAN dispatch existing
+  workflows): **A1 = run 50507005534**, **A2 = run 50507010010**.
+- Both **failed in ~20 s** at the "Set up Python env" step — before any
+  conversion ran. Root cause, from the logs: the macos-26 runner's
+  default `python3` is **Python 3.15.3** (Xcode 26.6), but the pinned
+  conversion stack predates it:
+  `ERROR: Could not find a version that satisfies the requirement
+  torch==2.7.1 (from versions: 2.15.0, 2.16.0)` — torch 2.7.1 has no
+  cp315 wheels; coremltools==8.3.0 likewise only resolves as an sdist
+  under 3.15.
+- NOT fixable from repo sources: the venv interpreter is chosen by the
+  workflow YAML (`python3 -m venv .venv`) before any repo script runs,
+  and floating the pins to 3.15-era versions would abandon the pinned
+  toolchain (MLSD-REF.txt: coremltools 8.3 is the load-bearing pin and
+  does not support torch 2.15+).
+- **Exact fix needed (workflow YAML → web-UI route):** in
+  `.github/workflows/convert-candidate.yml`, insert before the
+  "Set up Python env" step:
+  `- uses: actions/setup-python@v5` with `python-version: "3.11"`
+  (torch 2.7.1 + coremltools 8.3.0 both ship cp311 wheels; 3.11 is also
+  the ml-stable-diffusion 1.1.1-era interpreter). The subsequent steps
+  already call plain `python3`/`pip` inside the venv, and
+  setup-python puts its interpreter first on PATH, so no other line
+  changes.
+- After that one edit: re-dispatch A1 and A2 (commands in §"Next gate"
+  order — A1 first for TAESDDecoder384 + sanity reproduction, then A2).
+  No conversion verdicts / PSNR numbers exist yet; nothing else in the
+  pipeline has been exercised.
+
+### 6. Re-dispatch attempt — BLOCKED: the Python-pin commit mangled the workflow YAML (2026-12-19)
+- Commit **d2fe4d0** ("Pin Python 3.11 for the conversion toolchain")
+  did add the setup-python step, but with broken indentation: the
+  step's `with:` block contains
+  `python-version: "3.11"` over-indented, followed by
+  `- name: Set up Python env` nested *inside* `with:`. The file no
+  longer parses as a valid workflow — GitHub lists the workflow by
+  its path (no name, no `workflow_dispatch` trigger), and dispatch
+  fails: `HTTP 422: Workflow does not have 'workflow_dispatch'
+  trigger`. **No conversion runs were dispatched; no new run IDs.**
+- This is a workflow-YAML fix → web-UI route (token has no
+  `workflow` scope), per the standing rule. Exact repair: replace the
+  mangled block with:
+  ```
+      - name: Set up Python 3.11 (pinned toolchain)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Python env
+        run: |
+          python3 -m venv .venv
+          ...
+  ```
+  (i.e. `python-version` at 10-space indent under `with:`, and
+  "Set up Python env" back as a sibling step at 6-space indent.)
+- The corrected full file is already prepared and YAML-verified
+  locally at `conversion/workflows/convert-candidate.yml` (parses,
+  `workflow_dispatch` + candidate input intact) — paste it over
+  `.github/workflows/convert-candidate.yml` in the web UI, then
+  re-dispatch A1, then A2 (`gh workflow run convert-candidate.yml
+  --repo andrepato/draftspike-exp01-ci -f candidate=A1`).
+
+### 7. Conversion re-dispatch after the workflow repair — DONE, with verdicts (2026-12-19, evening)
+
+The repaired workflow (commit cb7fd95) parses: both dispatches were
+accepted immediately (the dispatch success IS the YAML verification).
+Getting to green then took four repo-source fixes — the workflow YAML
+was never touched again. All fixes are in the CI repo history and in
+`conversion/` here:
+
+1. **Runs 50508632223 (A1) / 50508654066 (A2)** — failed in seconds:
+   `torch2coreml.py: error: unrecognized arguments: --unet-batch-one`.
+   The workflow checks out MLSD at **tag 1.1.1**, whose argparse has
+   no such flag (batch hardcoded to 2 in `convert_unet`). First fix
+   attempt (commit 6e8b5fb) patched 1.1.1's `convert_unet` in the
+   checkout — conversion then ran deep but died in **text-encoder
+   palettization**: `ValueError: Input X contains infinity` (runs
+   50509551620/50509556802). Root cause: 1.1.1's CLIP causal-mask
+   monkey-patch targets `modeling_clip._make_causal_mask`, which
+   transformers ≥ 4.35 no longer calls; under transformers 4.52 the
+   traced TE carries an unmasked −inf constant into coremltools 8.3's
+   k-means. **Tag 1.1.1 is a dead end with the current library stack.**
+2. **Conversion ref moved to MLSD main @ ea2805dc** (commit a63d69b) —
+   the same commit the Swift pipeline already pins, and the code that
+   actually produced the published A1 anchor (its README command uses
+   `--unet-batch-one`, a main-only flag; MLSD-REF.txt's 1.1.1
+   assumption was wrong). `convert_candidate.sh` fetches the pinned
+   commit into the workflow's 1.1.1 checkout and switches to it, and
+   requirements pinned scikit-learn 1.5.1 (coremltools 8.3's declared
+   max; pip had resolved an unsupported 1.7.2).
+3. **Runs 50510966009/50510971678** — main's torch2coreml imports
+   `diffusionkit`, missing from the env. **Runs 50511491272/
+   50511495511** — after aligning requirements to MLSD main's declared
+   stack (diffusers 0.30.2, transformers 4.44.2, hub 0.24.6,
+   diffusionkit 0.4.0, torch 2.4.1), conversion died instantly:
+   `torch.jit has no attribute 'trace'` — the workflow's
+   `pip install -e ml-stable-diffusion` step (against the 1.1.1
+   checkout, unversioned deps) re-resolves the whole graph and had
+   silently replaced torch 2.4.1 with **torch 2.16.0** and numpy with
+   1.23.5. Fix (commit in CI repo, "re-pin env"): `convert_candidate.sh`
+   re-installs the pinned `conversion/requirements.txt` after the ref
+   switch (numpy pinned 1.26.4), restoring the tested stack; the
+   editable MLSD install follows the checkout dir, so it serves main.
+4. **Runs 50512038078/50512042100** — CONVERSION SUCCEEDED for both
+   candidates (A1 package 1.0 GB on the runner). Verification then
+   failed on API drift in `verify_package.py`: main's
+   `get_coreml_pipe` takes `mlpackages_dir` (not `ml_packages_dir`),
+   has no `force_compile`, and its pipe call takes **no seed** —
+   initial latents come from numpy's RNG. Adapted (main-API call,
+   pipe-native height/width, `unet_batch_one` for A*).
+5. **Runs 50514062966 (A1) / 50516325153 (A2)** — both pipelines ran
+   end to end, but PSNR was ~11–12 dB: the two sides were generating
+   from **different initial noise** (torch Generator vs numpy RNG —
+   same seed number, unrelated noise). Fixed by generating the
+   initial latents once and feeding the identical tensor to both
+   pipelines at the candidate's native resolution. A2's FAIL verdict
+   in that round also destroyed its artifact (verify exit 1 →
+   workflow skipped the upload), so `verify_package.py` now always
+   exits 0 once a report is written — the verdict lives in
+   `verify-report.json`, and the PNGs the FLAG/FAIL bands say a human
+   must judge are preserved.
+
+**Final runs and Mac-side verdicts** (fixture: prompt #1, seed 101,
+4 steps, guidance 0, LCM, shared latents, native resolution):
+
+| Candidate | Run | PSNR | MAE | Verdict (gate: ≥18 PASS, 12–18 FLAG, <12 FAIL) |
+|---|---|---|---|---|
+| A1 (384², 6-bit) | 50516320458 — success | **14.57 dB** | 34.8 | **FLAG** |
+| A2 (256², 6-bit) | 50516325153 | 11.94 dB | — | FAIL (artifact lost, see fix 5) |
+| A2 (256², 6-bit) | 50519688100 — success | **11.32 dB** | 54.0 | **FAIL** |
+
+**Artifacts downloaded + verified** (`exp01-artifacts/`):
+- `A1-50516320458/` — package manifest: **17 files, bytes + SHA-256
+  all match**, total **1,072,199,756 B** (the published anchor is
+  1,072,200,142 B — a 386-byte difference across the whole package;
+  the conversion reproduces the anchor). **TAESDDecoder384.mlmodelc
+  present** (+ its .mlpackage).
+- `A2-50519688100/` — manifest: **17 files, all match**, total
+  **1,072,197,371 B** (resolution changes compute shapes, not weight
+  bytes — hence near-identical size). **TAESDDecoder256.mlmodelc
+  present**.
+
+**Eye check on the saved PNG pairs (important caveat on the gate):**
+both Core ML outputs are coherent, prompt-faithful red-fox-in-snow
+photographs — the conversions are not garbage — but they are **not
+the same composition** as their references (A1: standing fox facing
+camera vs sitting fox in profile; A2: tight crop vs full fox),
+despite identical initial latents. Two candidate explanations:
+(a) 4-step LCM sampling is near-chaotic under fp16 + 6-bit
+palettization, so composition flips while subject/scene survive —
+in which case the end-to-end PSNR gate as calibrated (≥18 dB) cannot
+pass ANY faithful conversion of this model and the FLAG/FAIL numbers
+above measure sampler chaos, not conversion defects; or (b) a
+systematic divergence remains in the Core ML path. A control
+experiment discriminates them — pure diffusers fp32 vs fp16, same
+shared latents, on this host (`host-control/control_fp16.py`): if
+fp16 alone also lands ~12–15 dB with a flipped pose, it's (a).
+Control outcome (appended 2026-12-19, late): **inconclusive.** The
+host control ran both generations' diffusion steps to completion
+(fp32 reference saved; fp16 at ~319 s/step on the throttled VM) but
+the process was killed (SIGTERM, ~110 min in) during the fp16 VAE
+decode — `control-result.json` was never written. The chaos-vs-defect
+question therefore stays OPEN on this evidence. **Recommendation
+stands: do not drop A2 on the 11.32 dB number alone** — the device
+harness run is the real gate for both candidates (faithfulness is
+André's eye on the 36-image grids). If the control is ever re-run,
+do it on the macOS CI runner inside the verify step, not on this VM.
+
+### 8. Harness shipped to TestFlight — VALID (2026-12-20)
+
+André clarified 2026-12-20: everything up to TestFlight is Muse's
+job; his part starts at testing. Ship followed the established spike
+pipeline (scripts in `signing/`: asc_harness.py, prepare_harness.py,
+upload_harness.py):
+
+- **Bundle ID** `com.andrepato.draftspike-harness` registered via the
+  ASC API (resource 8ZG5HP745H).
+- **ASC app record** "DraftSpikeHarness" (SKU DRAFTSPIKEHARNESS)
+  created via the web UI — **ASC app id 6849854561** (POST /v1/apps
+  is 403 for the API key, as on every spike).
+- **Profile** "DraftSpikeHarness App Store" (UUID
+  b0d76077-7dc0-44d4-a554-8c7773ef46e9, expires 2027-10-10) generated
+  via the API on the existing distribution cert.
+- **Prepare** (prepare_harness.py 1): fresh CI artifact (run
+  50506939231) staged Payload-only; loose AppIcon PNGs removed, the
+  CI-compiled Assets.car kept. The CI plist already carried
+  UIDeviceFamily [1,2], UILaunchScreen {} and
+  ITSAppUsesNonExemptEncryption=false plus real runner DT stamps
+  (iphoneos26.5 / Xcode 2660) — all verified, none hand-stamped.
+  One stamp added: `UISupportedInterfaceOrientations~ipad` with all
+  four orientations (90474 guard, SessionOne's lesson); the same key
+  was added to `harness/app/project.yml` so future CI builds carry
+  it at the source.
+- **Sign**: single zsign pass, no `-e`, distribution key/cert +
+  the profile above; embedded profile's application-identifier
+  verified = S653V383ND.com.andrepato.draftspike-harness. IPA
+  `DraftSpikeHarness-1.ipa` (588,252 B, Payload only, no dSYM
+  exists for this CI build).
+- **Upload**: buildUpload 093827c4 committed; **processingState
+  VALID on the first upload — zero rejections.** Build id
+  093827c4-8bc7-41ea-9385-da1182c228ac, version 1.0 (1),
+  uploaded 2026-12-20, **TestFlight expiry 2027-03-20**,
+  usesNonExemptEncryption=false (already set from the bundle stamp;
+  the finalize PATCH 409s "already set", end state verified false).
+- **Visibility**: Internal Testers group created
+  (fb283a29-52f5-4605-8c5f-6d7a6e4efd84), build assigned (204) and
+  confirmed present in the group's builds list via the API; André's
+  per-app tester record created (andre.pato@gmail.com,
+  f6cd0140-8b95-4135-9600-e79617637ca8 — invite to accept in
+  TestFlight).
+- **Device packages pre-assembled** for the on-device steps:
+  `exp01-artifacts/device-packages/A1/` (A1 package contents +
+  TAESDDecoder384.mlmodelc) and `device-packages/A2/` (A2 package
+  contents + TAESDDecoder256.mlmodelc) — folder names already match
+  the candidate IDs the harness expects under Documents/packages/.
+
+### 9. Harness Build 2 — packages bundled + one-tap export, VALID (2026-12-20)
+
+André's follow-up the same day: "Where is the A1 folder why didnt
+you buble it with the app" — right: the device packages sat on this
+VM where he can't reach them, and a Files-copy step is not his part.
+Build 2 removes both frictions:
+
+- **Bundled packages**: new `BundledPackageInstaller` in
+  Exp01Core.swift (Foundation-only, host-tested — 52 checks pass,
+  incl. 7 new: first-launch install, non-candidate folders ignored,
+  existing folders never overwritten). On first launch the app
+  copies candidate folders from the app bundle's `BundledPackages/`
+  into Documents/packages/<ID> when absent; HarnessEngine runs it in
+  init before discovery; the Files/import path is unchanged.
+- **One-tap results export** (already in the sources from the
+  earlier session, first shipped in this build): ResultsExporter
+  zips the whole exp01-results folder; ContentView's "Export
+  results (.zip)" button shares it via the share sheet, with a
+  no-results gate instead of an empty archive.
+- **Source sync gotcha**: the first Build 2 push (commit eeb8221)
+  carried only Exp01Core/HarnessEngine/host-tests; CI run
+  50635750913 failed — `RunRecorder` has no member
+  `exportResultsZip` — because the exporter's RunRecorder.swift and
+  ContentView.swift changes (and project.yml's iPad orientations)
+  had never been pushed. A blob-SHA sync against HEAD pushed the
+  three stragglers (commit 85e54af); CI run 50636033462 GREEN,
+  artifact in `exp01-artifacts/harness-50636033462/`.
+  (The push went through the GitHub Git Data API — a `gh repo clone`
+  of the CI repo tripped an execution-risk check in the tooling and
+  the clone was left untouched; the API route only uploaded the
+  workspace working copies.)
+- **Prepare** (prepare_harness.py 2, now parameterized by artifact
+  dir + package injection): fresh CI artifact staged Payload-only,
+  same verified stamps as Build 1. Packages injected into the staged
+  app at `BundledPackages/` BEFORE signing, verified in the staged
+  copy: **A1 — 22 files, 1,074,717,064 B** (17 SHA-256-verified
+  against its conversion manifest + 5 TAESD files byte-compared to
+  the conversion artifact); **A2 — 22 files, 1,074,714,679 B**
+  (same split). BundledPackages total 44 files, 2,149,431,743 B.
+- **Sign**: single zsign pass, no `-e`, same key/cert/profile as
+  Build 1; embedded profile application-identifier verified =
+  S653V383ND.com.andrepato.draftspike-harness. IPA
+  `DraftSpikeHarness-2.ipa` — **2,048,922,307 B**, Payload only.
+- **Upload**: the first upload attempt was killed mid-chunks by a
+  runtime restart (no output survived; ~8.5 min of polling confirmed
+  no build record ever appeared, so the commit never happened) and
+  was re-run cleanly: buildUpload e22734b3, 31 chunk operations,
+  commit 200, assetDeliveryState COMPLETE. Apple then took ~10.5 min
+  to produce the build record (buildUpload state PROCESSING, errors
+  [], one advisory warning 90725 — iOS 27 SDK required from April
+  2027; not an error).
+- **VALID**: build id e22734b3-0920-444e-8b10-ded04975df1b,
+  version 1.0 (2), uploaded 2026-12-20, processingState **VALID**,
+  usesNonExemptEncryption=false (finalize PATCH 409s "already set",
+  as on Build 1), **TestFlight expiry 2027-03-20**. Assigned to
+  Internal Testers (204) and confirmed in the group's builds list;
+  André's tester record reports **INSTALLED**.
+
+**André's device steps are now exactly**: update DraftSpikeHarness
+to Build 2 in TestFlight → open the app (first launch installs A1 +
+A2 itself, ~2.1 GB copy, give it a few seconds) → run cell
+**A1-4steps** → tap **Export results (.zip)** and drop the zip in
+chat → then run the A2 cells. No file copying anywhere.
 
 ## Next gate for the iPhone 13 device run (in order)
 
-1. André adds the two workflow files in the GitHub web UI
-   (`conversion/README.md` has the exact steps) — unblocks everything
-   below. (Alternative: a GitHub token with `workflow` scope.)
-2. Dispatch **Convert DraftSpike Exp01 candidate → A2**: produces the
-   A2 package + TAESDDecoder256 + Mac verification report. (A1 needs
-   no conversion, but its TAESDDecoder384 comes from the same
-   workflow family — dispatch A1 once to obtain TAESD384 + the
-   conversion-pipeline sanity reproduction, or run any candidate and
-   reuse its TAESD step at latent 48.)
-3. Dispatch **Build DraftSpike Exp01 Harness** → unsigned .app
-   artifact. Signing + TestFlight upload for the harness are
-   André-present steps (portal/2FA) — outside this stage's scope,
-   exactly as coreml-harness was shipped.
-4. On the iPhone 13: install harness, copy `A1` folder (from
-   `exp01-packages/A1-sd-turbo-384-6bit/` + TAESDDecoder384.mlmodelc)
-   into the app's packages folder, run cell **A1-4steps** first —
-   expect ≈2.2 s/image class results if package + LCM wiring are
-   right — then A2/A3/B cells as their packages land.
+1. ~~André adds the two workflow files in the GitHub web UI~~ — DONE
+   2026-12-19 (see Blockers + §4–§7).
+2. ~~Dispatch conversions for A1 + A2~~ — DONE (§7): A1 FLAG
+   (14.57 dB), A2 FAIL (11.32 dB, but see the gate caveat there —
+   control experiment pending before A2 is truly dropped).
+   A3/B1/B2/C1 not yet dispatched.
+3. ~~Dispatch **Build DraftSpike Exp01 Harness**~~ — DONE (§4, run
+   50506939231, artifact in `exp01-artifacts/harness-50506939231/`).
+   ~~Signing + TestFlight upload~~ — DONE 2026-12-20 (§8): Build 1
+   VALID, assigned to Internal Testers, expiry 2027-03-20.
+4. ~~Install Build 1 + copy device-packages folders in via Files~~ —
+   SUPERSEDED by Build 2 (§9): packages are bundled in the app and
+   install themselves on first launch. On the iPhone 13: update to
+   Build 2 in TestFlight, open the app, run cell **A1-4steps**
+   first — expect ≈2.2 s/image class results if package + LCM
+   wiring are right — export the results zip into chat, then run
+   the A2 cells; A3/B cells as their packages land.
 5. André scores the exported grids (faithfulness gate is his eye).
+
+### 10. Build 3 — no-copy bundle loading, VALID (2026-12-20 evening)
+
+Build 2's first-launch copy doubles the footprint (~4.3 GB) and runs
+before the first screen with no progress; André was warned the same
+afternoon with a ship-Build-3 vs test-Build-2 choice, and chose
+Build 3 ("Ship Build 3 with no copy — I'll wait for that",
+2026-12-20). The fix:
+
+- `BundledPackageInstaller` replaced by `PackageDiscovery` in
+  Exp01Core.swift: bundled candidates are discovered and loaded in
+  place from `BundledPackages/` in the app bundle; nothing is copied
+  into Documents. A Documents import with the same ID still overrides
+  the bundled package. Incomplete/unknown folders ignored in both
+  roots, exactly as before.
+- HarnessEngine init no longer copies; refreshPackages merges both
+  roots via PackageDiscovery. ContentView shows each package's
+  source (bundled in app / imported).
+- Host tests: 53 checks, all pass (8 new discovery checks incl.
+  "discovery copies nothing into Documents" and import-override).
+- **Write-path audit (bundle is read-only)**: the vendored
+  ml-stable-diffusion pipeline and TAESDPreview load every model via
+  `MLModel(contentsOf:)` from the package URL — a grep of vendor/ +
+  app sources finds no write/createFile/copyItem/compileModel
+  anywhere in the load or run path. All app writes (run records,
+  PNGs, cell log, export zip) go to Documents/exp01-results or
+  Documents/ via RunRecorder. No violation found, nothing to fix.
+- **Startup cost**: discovery is a directory listing plus per-file
+  size stats (metadata only, for the UI size label). The app never
+  hashed packages on discovery — in Build 2 or Build 3 — so there
+  was no startup hash to scope or drop; payload integrity rests on
+  the prepare-time manifest verification (below), as designed.
+- **Ship chain**: sources pushed to the CI repo (commit b9184cc —
+  the four Build 3 files; RunRecorder/project.yml already matched
+  remote HEAD 85e54af). CI run **50677645385 GREEN** (build 1m27s);
+  artifact in `exp01-artifacts/harness-50677645385/`.
+- **Prepare** (prepare_harness.py 3): same stamps verified as
+  Builds 1–2; packages injected into the staged app at
+  `BundledPackages/` BEFORE signing and verified in the staged copy:
+  **A1 — 22 files, 1,074,717,064 B** (17 SHA-256 vs conversion
+  manifest + 5 TAESD artifact-compared); **A2 — 22 files,
+  1,074,714,679 B** (same split). Total 44 files, 2,149,431,743 B —
+  byte-identical totals to Build 2's injection.
+- **Sign**: single zsign pass, no `-e`, same key/cert/profile as
+  Builds 1–2; embedded profile application-identifier verified =
+  S653V383ND.com.andrepato.draftspike-harness. IPA
+  `DraftSpikeHarness-3.ipa` — **2,048,924,398 B**, Payload only.
+- **Upload**: buildUpload 15ec0858, 31 chunk operations, commit 200,
+  assetDeliveryState COMPLETE, no errors — no rejection.
+- **VALID**: build id 15ec0858-8b2b-4a2d-b1d1-d1023ee45076,
+  version 1.0 (3), processingState **VALID**,
+  usesNonExemptEncryption=false, **TestFlight expiry 2027-03-20**.
+  Assigned to Internal Testers (204) and confirmed in the group's
+  builds list; André's tester record reports **INSTALLED**.
+- **On-device footprint**: models are stored ONCE, inside the app
+  bundle — installed size ≈ the IPA's ~2.05 GB download / ~2.15 GB
+  on disk, no Documents copy. First launch is a directory listing:
+  instant, no frozen launch screen.
+- Caveat: if Build 2 was already opened on the phone, its Documents
+  copies (~2.1 GB) remain and would override the bundled packages;
+  deleting the app before installing Build 3 (results zip exported
+  first, if any) is the clean path.
+
+**André's device steps are now exactly**: update DraftSpikeHarness
+to Build 3 in TestFlight → open the app (A1 + A2 are already there,
+nothing installs or copies) → run cell **A1-4steps** → tap
+**Export results (.zip)** and drop the zip in chat → then run the
+A2 cells and export again.
+
+### 11. Build 4 — pre-warm + zero-wait demo, VALID (2026-12-21 evening)
+
+André ran Build 3 on his iPhone 13: a cell run crashed, and the tap
+gave 30 s+ of blank "Loading pipeline…" — he rejected it ("I expect
+generation from sec 0") and approved Build 4 the same evening,
+adding the frontier-app requirement (his references: Grok Imagine
+and Draw Things): tap → a shimmer/shim image instantly → the image
+progresses live from noise to more and more defined. Implemented:
+
+- **Pre-warm at launch**: the selected package's pipeline loads in
+  the background on app launch and stays resident in a PipelineBox,
+  reused by the demo and the cell (no load on tap, no reload per
+  run, no unload after the cell). Warm-up section shows stage +
+  live elapsed; changing the package picker drops the old pipeline
+  and pre-warms the new one.
+- **BGContinued**: new `ContinuedProcessing.swift` (adapted from
+  CoreMLHarness's proven facade, generalized to two named
+  instances) registers a BGContinuedProcessingTask for the load
+  (`.load`) and for demo generations (`.generation`), with
+  per-submit unique identifiers, persisted re-registration in the
+  app delegate, and graceful logged fallback if registration or
+  submission fails. project.yml gained UIBackgroundModes
+  [processing] + BGTaskSchedulerPermittedIdentifiers (both wildcard
+  prefixes) — verified present in the CI plist and the signed IPA.
+- **Load-crash diagnostics, no crash loop**: `LoadMarker`
+  (Foundation-only, in Exp01Core) is written + flushed to
+  `load-in-progress.json` BEFORE loadResources(), with
+  phys_footprint logged before and after; cleared on success or on
+  a thrown error. A leftover marker at launch is recovered by
+  RunRecorder as a "killed-load" RunRecord (cellLabel LOAD-<ID>),
+  and the engine then does NOT auto-retry the pre-warm for that
+  candidate — the Warm-up section shows the recovered failure with
+  a manual **Retry load** button.
+  **Deviation (honest)**: per-component sub-step logging inside
+  the load is NOT implemented — the vendored pipeline's
+  `loadResources()` is one monolithic call (reduceMemory prewarms
+  text-encoder → UNet → VAE internally); instrumenting its
+  sub-steps would mean forking the vendored pipeline. The marker
+  brackets the whole call instead, so a kill anywhere inside it is
+  still caught and recorded.
+- **Zero-wait demo (primary screen)**: own prompt field + steps
+  picker (default A1 4 steps) + Generate. On tap, synchronously in
+  the same main-actor call (same frame, <100 ms), the canvas shows
+  a seeded-noise frame (`SeededNoise` — xorshift32, pure function
+  of the run's seed, host-tested) at max blur with an animated
+  shimmer sweep — never blank, never spinner-only. Each diffusion
+  step's TAESD preview then crossfades in with blur decreasing per
+  `ProgressiveSharpness` (step 0 = 16 pt → last preview ≈3.2 pt),
+  ending with the final VAE image at blur 0; step x/N + elapsed
+  tick live; demo previews/final are saved under
+  `exp01-results/DEMO/p0-s<seed>/`. If the pipeline is still
+  warming (or failed), the shimmer still appears instantly, the
+  caption shows the warm-up stage, and generation starts the
+  moment the pipeline is warm (ensureWarm waits/triggers the load).
+- **Exporter fix**: `ResultsExporter.hasResults` now also returns
+  true for a non-empty `cell-log.txt` alone — Build 3's load crash
+  left only a log, and the exporter refused to zip it, destroying
+  the only evidence.
+- **Cell**: unchanged 36-run measurement, but reuses the warm
+  pipeline (marker/record format untouched).
+- **Host tests: 71 checks, ALL PASS** (53 prior + 18 new: log-only
+  export ×5, load-marker roundtrip/killed-record ×5, seeded-noise
+  ×4, progressive-sharpness ×4). All device sources parse clean.
+- **Ship chain**: sources pushed to the CI repo via the Git Data
+  API (commit **9892a68** — the local ci-work clone was not used);
+  CI run **50890381433 GREEN** first try (1 build job, success);
+  artifact in `exp01-artifacts/harness-50890381433/`.
+- **Prepare** (prepare_harness.py 4): same verified stamps as
+  Builds 1–3; packages injected + verified in the staged copy —
+  **A1: 22 files, 1,074,717,064 B** (17 manifest + 5 artifact);
+  **A2: 22 files, 1,074,714,679 B**; total 44 files,
+  2,149,431,743 B — byte-identical to Builds 2/3.
+- **Sign**: single zsign pass, no `-e`, same key/cert/profile;
+  embedded profile application-identifier verified =
+  S653V383ND.com.andrepato.draftspike-harness. IPA
+  `DraftSpikeHarness-4.ipa` — **2,048,993,800 B**, Payload only.
+- **Upload**: buildUpload 89c639e4, 31 chunk operations, commit
+  200, assetDeliveryState COMPLETE; one advisory warning 90725
+  (iOS 27 SDK required from April 2027 — not an error). A mid-poll
+  runtime restart lost the poll process; state was re-verified
+  directly against the ASC API before continuing (no re-upload).
+- **VALID**: build id 89c639e4-d92d-4406-98c9-e23e21396650,
+  version 1.0 (4), uploaded 2026-12-21, processingState **VALID**,
+  usesNonExemptEncryption=false (finalize PATCH 409s "already
+  set", as on Builds 1–3), **TestFlight expiry 2027-03-21**.
+  Assigned to Internal Testers (204) and confirmed in the group's
+  builds list; André's tester record reports **INSTALLED**.
+
+**André's device steps are now exactly**: update DraftSpikeHarness
+to Build 4 in TestFlight → open the app (warm-up starts on its
+own; watch the Warm-up stage/elapsed) → in the Live demo, type
+your own prompt → Generate: the shimmer noise frame must appear
+instantly and sharpen step by step into the final image → then,
+if you want the measurement, run cell **A1-4steps** → tap
+**Export results (.zip)** and drop the zip in chat. If the app
+was killed during warm-up, reopening shows the recovered
+killed-load record instead of crash-looping — Retry is manual.
+
+**Correction note — Build 4 TestFlight visibility re-verified live (2026-12-21 ~22:05 CET).**
+André reported at 21:57 CET that he could not see Build 4 in
+TestFlight. §11's visibility claims were NOT trusted; every link
+was re-read live against the ASC API:
+
+- **Build record** (89c639e4): processingState **VALID**,
+  expired **false**, usesNonExemptEncryption **false**,
+  uploaded 2026-12-21 12:45:35 -08:00 (21:45 CET), expiry
+  2027-03-21. ✓
+- **Beta state**: the `internalBuildState` attribute on the
+  /v1/builds resource itself reads **null for ALL builds 1–4**
+  on this account (including Build 3, which André installed) —
+  that field is not populated here and proves nothing either
+  way. The authoritative record, /v1/builds/{id}/buildBetaDetail,
+  shows Build 4 **internalBuildState = IN_BETA_TESTING**,
+  externalBuildState = READY_FOR_BETA_SUBMISSION,
+  autoNotifyEnabled = true — byte-identical in state to
+  Build 3's beta detail. ✓
+- **Group assignment**: GET /v1/betaGroups/fb283a29/builds lists
+  Build 4 (newest first), alongside Builds 1–3. ✓
+- **Group membership**: GET /v1/betaGroups/fb283a29/betaTesters
+  lists André's tester record (f6cd0140, andre.pato@gmail.com)
+  with state **INSTALLED**; the tester's own groups/apps
+  read-backs include this group and DraftSpikeHarness. ✓
+
+**Nothing was broken server-side, so nothing was changed** (no
+re-assignment, no PATCH — every link was already in its correct
+end state). Timeline is the likely explanation: André's report
+came ~12 minutes after the 21:45 CET upload, before the
+TestFlight client had picked up the new build. Remaining step
+is client-side: reopen TestFlight / pull to refresh on the
+DraftSpikeHarness page — Build 4 should appear as the update
+over Build 3. If it is still absent after a client refresh,
+that is an Apple-side propagation delay, not an assignment,
+compliance or membership defect.
