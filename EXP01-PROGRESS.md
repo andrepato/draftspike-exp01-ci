@@ -831,3 +831,180 @@ load_stage1_ms is the new time-to-ready against Build 5's
 ~70 s total_ms, load_components_ms shows where the time went,
 and peak_footprint_bytes is the parallel load's footprint
 proof on the 4 GB iPhone 13.
+
+### 14. Build 7 — GPU-first bridge + per-file export (2026-12-27)
+
+André's orders (21:41 + 21:42) after Build 6: (a) the goal is
+**generating within 20 s of a cold install** — a cold ANE compile
+of the A1 UNet cannot hit that on the A15, so the bridge is:
+generate on GPU first (Metal compiles in seconds), warm the ANE
+pipeline in the background, swap when ready; (b) **replace the
+zip export with individual file downloads** — the zip's PNGs
+blew past the 25 MB chat upload limit and he had to pick files
+out of it by hand in Files. $0 spent; no portal/2FA work
+(entitlement + profile WB4VFHLT34 carried over from Build 5).
+
+CODE — DONE, committed + pushed (draftspike-exp01-ci **cec2bbb**,
+plus access-control fix **1d5bdc6**, see SHIP):
+
+- **Bridge state machine (Exp01Core, host-pinned).**
+  BridgePhase/BridgeEvent/BridgeStateMachine: idle → loadingGPU
+  → readyGPU → warmingANE → readyANE, with recoveringGPU →
+  degradedGPU on ANE failure, warmingANE → loadingGPU on a
+  Generate-tap abort, and reset from anywhere. Invalid events
+  are no-ops, so racing completions cannot corrupt the bridge.
+  HarnessEngine owns timers/tasks/pipelines and only sends
+  events.
+- **Stage 0 — GPU bridge.** performBridgeLoad writes the load
+  marker (now with phase "gpu") and loads a pipeline configured
+  .cpuAndGPU through the SAME staged fork as the ANE load
+  (stage 1 TE+UNet parallel + TAESD alongside; stage 2 VAE in
+  the background, wait-at-decode as in Build 6). GPU-ready =
+  stage 1 + TAESD landed and the pipeline stored; the app
+  generates from that moment. **load_gpu_ready_ms** on the LOAD
+  record = milliseconds from load start (marker written) to
+  that store — the figure the 20 s cold-install goal is judged
+  on. BGContinued completes at GPU-ready, as Build 6's did at
+  stage 1.
+- **ANE warm + swap — sequencing and the memory reasoning.**
+  Triggers: the first completed generation (demo or cell), or
+  20 s idle on the GPU pipeline. The warm UNLOADS the GPU
+  pipeline first and only then runs Build 6's staged ANE load:
+  the two UNets are NEVER resident together. Resident weights
+  are ~930 MB per pipeline (TE 305 MB + UNet 623 MB on disk);
+  both pipelines resident plus activations would peak far above
+  the proven single-pipeline load peak on the 4 GB phone — the
+  jetsam shape that killed Builds 3/4. The price is a not-ready
+  gap after first readiness, and it is fully fenced:
+  a Generate tapped during the gap ABORTS the swap at the
+  stage-1 boundary (the ANE attempt is discarded — its compile
+  cache persists, so the next warm is faster — the GPU pipeline
+  reloads in seconds and the tap generates there); a generation
+  already running finishes on the pipeline it started (the swap
+  only begins when nothing is running); an ANE-load FAILURE
+  reloads the GPU pipeline and lands the bridge in degradedGPU
+  for the rest of the launch, with the reason in the LOAD
+  record and the cell log — never a crash, never a retry loop.
+  After an abort the warm re-arms (next generation / idle) and
+  its success writes a separate "ane-warm" record.
+- **Peak across the whole window.** The Build 5 footprint
+  sampler now runs from bridge start until the bridge SETTLES
+  (ANE resident / degraded / abort-restored), so the LOAD
+  record's peak_footprint_bytes covers the GPU load AND the
+  swap. total_ms = bridge start → settle; load_stage1_ms /
+  load_stage2_ms / load_components_ms describe the ANE staged
+  load, as in Build 6. A re-warm's record samples its own warm
+  window and says so.
+- **Cold marker.** RunRecorder evaluates isColdLaunch in init,
+  BEFORE any recovery appends: cold = no prior results (runs /
+  log / PNGs) AND no leftover marker. The LOAD record gains
+  **load_cold** (CSV `load_cold`, appended after Build 6's
+  columns with `load_gpu_ready_ms`). A delete + reinstall
+  produces a provably cold row; an update launch never does.
+- **Load marker phase.** LoadMarker gains `phase` ("gpu" /
+  "ane", decode-if-present; pre-Build-7 markers decode nil =
+  stage-0 behaviour). The marker is re-written with phase "ane"
+  before the warm unloads the GPU pipeline. A leftover "ane"
+  marker at launch appends the killed-load record (wording now
+  states the app was already generating on GPU) and pauses ONLY
+  the warm for that candidate for one launch — the GPU bridge
+  still pre-warms; no warm crash-loop. A leftover "gpu" marker
+  keeps the Build 4–6 behaviour (no auto pre-warm, manual
+  Retry; Retry re-runs the whole bridge).
+- **Per-file export (zip REMOVED).** ResultsExporter loses the
+  zip writer entirely (makeArchive/CRC-32/archive naming and
+  ResultsExportError deleted — not hidden, gone). The Results
+  section now has **Share runs.csv** and **Share cell-log.txt**
+  buttons sharing the files in place at their stable paths;
+  ResultsFiles.availableFile (Exp01Core) gates each tap: a
+  missing/empty file produces an explicit "nothing was shared"
+  message, a present file confirms with its byte size before
+  the share sheet opens. Works from cold launch. hasResults
+  survives (cold detection uses it).
+- **VAEEncoder: nothing to exclude.** Verified in the shipped
+  packages: A1 and A2 carry TextEncoder/Unet/VAEDecoder only —
+  no VAEEncoder.mlmodelc — so the vendored init already creates
+  no encoder and stage 2 never loads one. (LoadPlan stage 2
+  still lists it for imported packages that might carry one.)
+  The precomputed demo-embedding idea was NOT taken: it did
+  not fall out naturally and would have complicated the bridge.
+- **Regression safety.** Builds 5+6 behaviour intact: TAESD
+  declared-type decode, staged ANE load with per-component
+  timings, marker + manual Retry, BGContinued, runs.csv
+  backward compatibility (Build 7 fields decode-if-present;
+  a Build 6-shaped record and a Build 5-shaped record both
+  decode with defaults — host-pinned). Every generation logs
+  which pipeline kind served it ("demo/cell generating on the
+  GPU/ANE pipeline").
+- **Host tests: 135/135 PASS** (107 Build 6 − 12 zip checks
+  removed + 40 new: per-file export names/availability, marker
+  phase roundtrip + pre-Build-7 marker decode + killed-warm
+  wording, ColdLaunch truth table, bridge record roundtrip /
+  CSV placement / Build 6-shaped decode, and the full bridge
+  transition table — happy, abort, degraded, dead-restore and
+  no-op paths). The three Build 6 CSV checks were updated for
+  the appended Build 7 columns (same append-only rule Build 6
+  applied to Build 5's). Touched device sources parse clean.
+
+SHIP — COMPLETED 2026-12-27 (evening):
+- **CI.** Push run 52177402260 got a runner and FAILED on two
+  access-control errors (HarnessEngine.swift:342/347 —
+  BridgeLoadContext stores the `private` LoadFootprintSampler).
+  Fixed in 1d5bdc6 (sampler internal; it is nested inside
+  HarnessEngine, so nothing is exposed). The queued duplicate
+  dispatch 52178550680 was cancelled by hand. Push run
+  **52178630247** went GREEN. Artifact downloaded to
+  exp01-artifacts/harness-52178630247/.
+- **Prepare** (prepare_harness.py 7 harness-52178630247): all
+  plist/DT checks ok (iphoneos26.5, Xcode 2660); packages
+  re-verified byte-identical — A1: 22 files, 1,074,717,064 B;
+  A2: 22 files, 1,074,714,679 B (44 files, 2,149,431,743 B).
+- **Sign**: zsign ONCE, no -e, profile WB4VFHLT34.
+  **Entitlement verified inside the finished IPA**: embedded
+  profile UUID 0e0c1a73-…,
+  com.apple.developer.kernel.increased-memory-limit = **True**,
+  application-identifier
+  S653V383ND.com.andrepato.draftspike-harness,
+  CFBundleVersion 7, Payload only (84 entries). IPA
+  `DraftSpikeHarness-7.ipa` — **2,049,033,305 B**.
+- **Upload**: the first upload process was SIGTERM'd by the
+  session at ~169 s with no build committed (verified via the
+  API: zero Build 7 build records); the re-run was detached
+  (setsid/nohup, log signing/upload7.log) and completed —
+  buildUpload **61864709-ca26-42d9-8164-570571bbc005**, 31
+  chunk operations, commit 200, assetDeliveryState COMPLETE,
+  zero errors/warnings. (The uncommitted first buildUpload
+  expires on Apple's side; nothing references it.)
+- **VALID**: build id 61864709-ca26-42d9-8164-570571bbc005,
+  version 1.0 (7), uploaded 2026-12-27, processingState
+  **VALID**, usesNonExemptEncryption=false (finalize PATCH 409
+  "already set", as on Builds 1–6), **TestFlight expiry
+  2027-03-27**. Assigned to Internal Testers (204, group
+  fb283a29); buildBetaDetail internalBuildState =
+  **IN_BETA_TESTING**; André's tester record **INSTALLED**.
+
+**André's device test (the 20 s verdict)**: in TestFlight,
+DELETE DraftSpikeHarness from the iPhone 13 first, then
+reinstall Build 7 — an update is NOT a cold install and would
+not prove the goal. Then:
+1. Open the app and start a stopwatch at the tap. Note when
+   the Warm-up section says "ready on GPU" — that is the
+   bridge's promise: generation is live from that moment.
+2. Immediately run the demo Generate (your own prompt): it
+   must produce the shimmer → previews → final image ON THE
+   GPU pipeline, without waiting for any ANE load.
+3. Let the app sit ~20 s (or just complete the demo): the ANE
+   warm runs in the background; the Warm-up section ends at
+   "fully warm — ANE pipeline resident". Run the demo again —
+   it is served by the ANE pipeline (the cell log says which
+   pipeline served each run).
+4. Share **runs.csv** back (Results → Share runs.csv — one
+   small file, no zip). The LOAD-A1 row settles the goal:
+   **load_cold must be 1** (proof the launch was genuinely
+   cold) and **load_gpu_ready_ms** is the number judged
+   against 20,000 ms. The same row's total_ms +
+   load_stage1_ms / load_stage2_ms / load_components_ms show
+   the ANE swap that followed, and peak_footprint_bytes is
+   the footprint peak across the whole bridge + swap window
+   on the 4 GB phone. Share cell-log.txt too if anything
+   looked off — the bridge narrates every transition there.
