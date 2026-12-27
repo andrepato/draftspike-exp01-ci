@@ -720,3 +720,114 @@ exact decode) and sharpen step by step -> Export results (.zip)
 and drop it in chat: the LOAD-A1 row in runs.csv
 (peak_footprint_bytes during the resident load) is the
 footprint proof on the 4 GB iPhone 13.
+
+### 13. Build 6 — parallel + staged warm-up (2026-12-27)
+
+André's order (20:15) after Build 5 passed on his iPhone 13
+("app works quite well") but warm-up took ~70 s (his stopwatch,
+20:11). Scope: parallel component load + staged warm-up +
+per-component timing. $0 spent; no portal/2FA work (entitlement
++ profile WB4VFHLT34 from Build 5 carried over).
+
+CODE — DONE, committed + pushed (draftspike-exp01-ci **130fac9**):
+- **Parallel load (vendored fork).**
+  StableDiffusionPipeline.swift gains ComponentLoadTiming,
+  loadStage1Resources() (text encoder + UNet CONCURRENTLY) and
+  loadStage2Resources() (VAE decoder + optional
+  encoder/ControlNet/safety, concurrently), via a DispatchGroup
+  helper that attempts every component and rethrows the first
+  error. Components are independent ManagedMLModels (own serial
+  queues), so cross-component concurrency is safe. Upstream
+  sequential loadResources() is untouched. VENDORED.md records
+  the fork.
+- **Staged warm-up (HarnessEngine.performLoad).** Stage 1 =
+  TE + UNet in parallel with the TAESD decoder loading alongside
+  on its own task; when stage 1 lands the pipeline is stored,
+  the load marker is CLEARED, BGContinued completes, and the app
+  reports ready-to-generate. Stage 2 (VAE decoder) loads
+  immediately after in a background task. A Generate that
+  reaches final decode first WAITS: decodeToImages() now calls
+  decoder.loadResources() explicitly, and ManagedMLModel
+  serialises that wait on its queue (no-op when resident) — it
+  never fails for a not-yet-loaded VAE. Package switches bump a
+  box generation counter so a superseded load's stage-2
+  completion is recognised and skips its record. Retry re-runs
+  the full staged load.
+- **Concurrency limit, deliberate.** Stage 1 runs at most the
+  two big models (TE 305 MB + UNet 623 MB on disk) plus the
+  2.5 MB TAESD concurrently — the VAE's load transient does NOT
+  stack onto stage 1's peak, which is the peak that matters on
+  the 4 GB iPhone 13. NOTE: Build 5's numeric LOAD-A1 peak lives
+  in André's device runs.csv (his export), not in this repo —
+  §12 recorded the mechanism, not the figure — so the limit was
+  set from package sizes + the entitlement ceiling, and the
+  sampler still proves the real peak: it now runs until stage 2
+  settles, covering both stages. Build 6's LOAD-A1 row
+  (peak_footprint_bytes) is directly comparable to Build 5's.
+- **Per-component timing.** The vendored callbacks feed a
+  thread-safe LoadTimingBook (Exp01Core). Cell log gets a
+  stage-1 line (with component breakdown) and a stage-2 line.
+  The LOAD RunRecord — written by the stage-2 completion, so a
+  kill during stage 2 still leaves the stage-1 log line —
+  carries totalMs = load start → stage 2 settled (comparable
+  to Build 5's single ~70 s figure) plus NEW fields
+  loadStage1Ms / loadStage2Ms / loadComponentMs, exported as
+  runs.csv columns load_stage1_ms / load_stage2_ms /
+  load_components_ms APPENDED after the 17 Build 1–5 columns
+  (positions unchanged). Parallelism is provable from the
+  record: a stage's component sum exceeding its wall time IS
+  the overlap.
+- **RunRecord backward compatibility.** New fields decode with
+  defaults when absent (custom init(from:)), so the phone's
+  Build 5 runs.json survives the first Build 6 append instead
+  of being silently dropped; explicit memberwise init added
+  (the custom decoder suppresses the synthesized one).
+- **Stage policy pinned host-side** as LoadPlan in Exp01Core:
+  stage1 = [TE, UNet, +TAESD], stage2 = [VAEDecoder,
+  +VAEEncoder/ControlNet/SafetyChecker when present].
+- **Host tests: 107/107 PASS** (89 Build 5 + 18 new: LoadPlan
+  membership/disjointness, vendored-name mapping, timing-book
+  ordering/format/replace semantics, 700 concurrent writes,
+  load-record roundtrip, CSV column placement, Build 5-shaped
+  JSON decode). Touched device sources parse clean.
+
+SHIP — COMPLETED 2026-12-27 (evening):
+- **CI.** macos-26 capacity cancelled three runs in queue at
+  ~15 min each (push 52166208183, dispatches 52166406565 and
+  52166777950 — zero steps ran, not code failures). Fourth
+  attempt, dispatch **52167315051**, acquired a runner and went
+  GREEN. Artifact downloaded to
+  exp01-artifacts/harness-52167315051/.
+- **Prepare** (prepare_harness.py 6 harness-52167315051): all
+  plist/DT checks ok (iphoneos26.5, Xcode 2660); packages
+  re-verified byte-identical — A1: 22 files, 1,074,717,064 B;
+  A2: 22 files, 1,074,714,679 B (44 files, 2,149,431,743 B).
+- **Sign**: zsign ONCE, no -e, profile WB4VFHLT34.
+  **Entitlement verified inside the finished IPA**: embedded
+  profile UUID 0e0c1a73-…,
+  com.apple.developer.kernel.increased-memory-limit = **True**,
+  application-identifier
+  S653V383ND.com.andrepato.draftspike-harness,
+  CFBundleVersion 6, Payload only. IPA
+  `DraftSpikeHarness-6.ipa` — **2,049,020,014 B**.
+- **Upload**: buildUpload 827b22ef-394f-4262-9fc7-d11daf005cf1,
+  31 chunk operations, commit 200, assetDeliveryState COMPLETE,
+  zero errors/warnings.
+- **VALID**: build id 827b22ef-394f-4262-9fc7-d11daf005cf1,
+  version 1.0 (6), uploaded 2026-12-27, processingState
+  **VALID**, usesNonExemptEncryption=false (finalize PATCH 409
+  "already set", as on Builds 1–5), **TestFlight expiry
+  2027-03-27**. Assigned to Internal Testers (204, group
+  fb283a29); buildBetaDetail internalBuildState =
+  **IN_BETA_TESTING**; André's tester record **INSTALLED**.
+
+**André's device steps**: update DraftSpikeHarness to Build 6
+in TestFlight → open the app: warm-up should now report ready
+at stage 1 (TE+UNet+TAESD), with "fully warm" following when
+the VAE lands → run the demo Generate (a tap before the VAE
+lands must still complete — it waits at final decode) →
+Export results (.zip) and drop it in chat: the LOAD-A1 row's
+load_stage1_ms is the new time-to-ready against Build 5's
+~70 s total_ms, load_components_ms shows where the time went,
+and peak_footprint_bytes is the parallel load's footprint
+proof on the 4 GB iPhone 13.
