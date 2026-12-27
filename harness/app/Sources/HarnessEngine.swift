@@ -552,7 +552,10 @@ final class HarnessEngine: ObservableObject {
     /// cause). The peak lands in the load RunRecord's
     /// peakFootprintBytes — the resident-footprint evidence for
     /// the 4 GB iPhone 13.
-    private final class LoadFootprintSampler {
+    // Internal (not private) because BridgeLoadContext — also
+    // nested here — stores one and takes one in its init; a
+    // private type cannot appear in an internal member's signature.
+    final class LoadFootprintSampler {
         private var peak: Int64 = 0
         private var running = false
         private let lock = NSLock()
