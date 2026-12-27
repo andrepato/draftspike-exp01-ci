@@ -602,3 +602,70 @@ DraftSpikeHarness page — Build 4 should appear as the update
 over Build 3. If it is still absent after a client refresh,
 that is an Apple-side propagation delay, not an assignment,
 compliance or membership defect.
+
+### 12. Build 5 — TAESD + resident pipeline + memory entitlement (2026-12-27)
+
+André chose the full-scope fix (15:49) after the retrieved crash
+log PROVED Cause 2 (see crashlog-a1-2026-12-27/VERDICT.md):
+EXC_BAD_ACCESS in TAESDPreviewDecoder.cgImage(from:) on the
+iPhone 13, 97 s after launch, in the demo's first TAESD preview.
+
+CODE — DONE, committed + pushed (draftspike-exp01-ci **341ce8c**):
+- **TAESD fix.** cgImage(from:) no longer binds the MLMultiArray
+  as Float32. New TAESDConversion in Exp01Core.swift reads the
+  buffer at the array's DECLARED element type: both bundled
+  TAESD models declare Float16 (A1 1x3x384x384 = 884,736 B;
+  A2 1x3x256x256 = 393,216 B — both verified in their
+  metadata.json). Exactly count x bytesPerElement bytes are
+  copied out; Float16->Float32 is exact bit math; a short buffer
+  or an out-of-range strided index returns nil (failed preview),
+  never a read past the buffer.
+- **Resident pipeline.** performLoad now passes
+  reduceMemory: false, so the vendored loadResources() loads
+  TE/UNet/VAE and they STAY loaded (Build 4's reduceMemory: true
+  only prewarmed — load+unload per model — so every tap
+  reloaded). New LoadFootprintSampler samples phys_footprint
+  every 50 ms during the load; every load (success or failure)
+  appends a LOAD-<id> RunRecord: run_kind "load"/"load-failed",
+  total_ms = load wall time, peak_footprint_bytes = the sampled
+  peak, failure text carries footprint before/after on success.
+  André's first Build 5 run record IS the resident-footprint
+  proof on the 4 GB iPhone 13. Load marker + manual Retry,
+  BGContinued and log-only zip export are unchanged.
+- **Host tests: 89/89 PASS** (71 Build 4 + 18 new TAESD checks
+  pinning the exact arithmetic the old code got wrong: byte
+  counts per type, half->single vectors incl. subnormal/NaN/inf,
+  short-buffer refusal, Float32-decode refusal of a Float16
+  buffer, strided RGBA end-to-end, out-of-range stride = nil).
+  Touched device sources parse clean (swiftc -parse).
+
+SHIP — BLOCKED at two independent steps, nothing improvised:
+1. **CI capacity.** Runs 52133493375 (push), 52135387953 and
+   52137315781 (dispatches) were ALL cancelled after exactly
+   15m0s queued: no macos-26 runner was ever assigned, zero
+   steps ran. Not a code failure (Build 4 built green on the
+   same image). Retry the dispatch when capacity returns; the
+   artifact for 341ce8c is the input to prepare.
+2. **Increased Memory Limit is portal-only.** Verified live
+   2026-12-27: App ID 8ZG5HP745H carries only IN_APP_PURCHASE;
+   POST /v1/bundleIdCapabilities with INCREASED_MEMORY_LIMIT
+   returns 409 — the value is not API-settable (same finding as
+   SongSpike + SketchSpike). Enabling it needs the developer
+   portal web UI signed in as André (2FA while he is present):
+   Identifiers -> com.andrepato.draftspike-harness -> check
+   Increased Memory Limit -> save. That invalidates profile
+   75Y3PW22Q2; afterwards regenerate it via asc_harness.py
+   create-profile, replace
+   signing/DraftSpikeHarness_App_Store.mobileprovision, then
+   prepare_harness.py 5 -> zsign ONCE (no -e; the regenerated
+   profile carries the entitlement) -> VERIFY
+   com.apple.developer.kernel.increased-memory-limit=true in
+   the signed app's embedded profile before upload ->
+   upload_harness.py (ASC_APP_ID=6849854561, ASC_BUILD=5) ->
+   VALID poll -> finalize (Internal Testers + André state).
+   A1/A2 packages remain byte-identical to Build 4 (prepare
+   re-verifies every file against the conversion manifests).
+
+$0 spent. No IPA built, nothing uploaded — Build 5 is NOT in
+TestFlight yet; it is held on (1) a macos-26 CI runner and
+(2) André's portal capability toggle.
