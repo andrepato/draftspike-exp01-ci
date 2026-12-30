@@ -1008,3 +1008,151 @@ not prove the goal. Then:
    the footprint peak across the whole bridge + swap window
    on the 4 GB phone. Share cell-log.txt too if anything
    looked off — the bridge narrates every transition there.
+
+### 15. Build 8 — GPU bridge removed, Build 6 load restored (2026-12-30)
+
+André's order (11:09) after the Build 7 cold-install crash and
+the dual Claude + Codex line-by-line review at 5bb4f47 (both
+reviewers' recommendation): revert the load path to Build 6.
+$0 spent; no portal/2FA work (entitlement + profile WB4VFHLT34
+carried over).
+
+THE CRASH (proven, crashlog-build7-2026-12-30/VERDICT.md):
+Build 7 died 33 s after launch on André's iPhone 13 —
+EXC_CRASH/SIGABRT inside Apple's MPSGraph
+(MPSGraphTensorData initWithMTLBuffer assertion via Espresso
+E5RT) on the FIRST UNet prediction of the .cpuAndGPU bridge
+pipeline (runDemo → generateImages → Unet.predictNoise). The
+palettised ANE-converted UNet violates an MPSGraph tensor
+invariant and the framework abort()s — uncatchable from Swift.
+Build 6 (same model, .cpuAndNeuralEngine) generated fine.
+
+RACE CROSS-CHECK (recorded BEFORE the bridge code was deleted;
+settles the reviewers' one disagreement — Claude claimed it,
+Codex did not find it): **Claude is right; the race is real in
+the Build 7 code.** Evidence (Build 7 sources at 5bb4f47):
+- startAneWarm flips the phase to warmingANE synchronously
+  (HarnessEngine.swift:810 bridgeSend) and only then launches
+  the warm as a .utility detached task (:814).
+- performAneWarm does real work BEFORE removing the GPU
+  pipeline: bridge-context fetch/create, then
+  markLoadStarted (:1034 — an atomic file write plus an fsync'd
+  cell-log append, RunRecorder.swift:75-88, :177) — and only
+  then takeActivePipelineForSwap (:1039) + unloadResources
+  (:1042). The whole window leaves the GPU pipeline stored in
+  the box.
+- ensureWarm (:1222) checks box.snapshot() FIRST (:1226) and
+  returns true before its phase switch (:1230) is ever reached.
+  A Generate tap in the window therefore generates on the
+  still-stored GPU pipeline and never calls requestSwapAbort.
+  Codex's cited abort path (its review, HarnessEngine
+  :1227-1234) only runs when snapshot() is ALREADY nil — i.e.
+  after the take — which is why Codex missed the window.
+- The warm task then takes and unloads the very pipeline the
+  generation is using. The generation holds its own reference
+  and keeps predicting; the vendored ManagedMLModel.perform
+  (ManagedMLModel.swift:60-68) calls loadModel(), which reloads
+  any model whose loadedModel == nil — so the GPU UNet is
+  lazily reloaded WHILE the ANE staged load runs: both UNets
+  resident, the bridge's core invariant violated.
+- The invariant that would have caught it —
+  BridgePhase.generationsMustWait (Exp01Core.swift:959-964,
+  true during warmingANE) — is defined and host-tested
+  (host-tests/main.swift:493, 499, 521) but was never read
+  anywhere in the engine.
+Caveats, for honesty: the window is narrow (utility-task
+scheduling + marker write before the take), and whether it was
+hit in the actual crash is NOT established — the crash is
+proven to be the MPSGraph abort, which needs no race. The race
+was a real Build 7 defect regardless; the revert removes the
+entire class.
+
+CODE — DONE, committed + pushed (draftspike-exp01-ci c65b8d5):
+- **Load path = Build 6, exactly.** HarnessEngine restored
+  from the Build 6 sources (130fac9) for the load path:
+  .cpuAndNeuralEngine staged load — stage 1 TE + UNet in
+  parallel with TAESD alongside → ready-to-generate; stage 2
+  VAE decoder in background with wait-at-decode; reduceMemory:
+  false (resident); load marker + manual Retry; BGContinued;
+  LoadFootprintSampler until stage 2 settles; per-component
+  timings and the load_stage1_ms / load_stage2_ms /
+  load_components_ms LOAD-record columns as in Build 6.
+- **Bridge removed entirely.** BridgeStateMachine /
+  BridgePhase / BridgeEvent / PipelineKind deleted from
+  Exp01Core (tombstone comment only); stage-0 .cpuAndGPU load,
+  ANE warm/swap, degradedGPU, and the load marker's "phase" key
+  all gone. Grep-verified: no GPU-configured pipeline is
+  constructed anywhere in the app (the single pipeline
+  construction site is performLoad's .cpuAndNeuralEngine).
+- **Kept from Build 7:** per-file shares (Share runs.csv /
+  Share cell-log.txt — no zip anywhere; RunRecorder is Build
+  7's with only comment updates) and the load_cold flag, now
+  written by performLoad's LOAD records (success + failure).
+- **load_gpu_ready_ms: legacy schema.** The RunRecord field,
+  JSON key and CSV column are KEPT (Build 8 always writes the
+  -1 default) so Build 7 records on André's phone round-trip
+  losslessly and no runs.csv column moves. Documented as
+  legacy in the RunRecord comment — do not reuse the field.
+- **Marker back-compat.** Build 8's LoadMarker is the Build 6
+  synthesized-Codable form (no phase key); a leftover Build 7
+  marker (with "phase": "ane"/"gpu") still decodes (unknown key
+  ignored) and gets the standard killed-load treatment —
+  host-pinned.
+- **Demo run record (the reviewers' evidence gap, closed).**
+  runDemo previously wrote NO RunRecord and NO run marker —
+  the Build 7 crash, inside the demo's first generation, left
+  no runs.csv trail. Build 8's demo writes a RunMarker
+  (cellLabel "DEMO") before generating — a mid-demo kill is
+  recovered at next launch as a "killed" DEMO record, exactly
+  like a cell run — and appends a full RunRecord on completion
+  (run_kind "demo": step times, TAESD decode times, previews
+  decoded, TTFP, final decode, total, footprint peak, thermal,
+  produced-image, failure), then clears the marker.
+- **Host tests: 120/120 PASS** (135 Build 7 − 30 bridge /
+  marker-phase checks + 15 new: cold truth table kept, Build
+  7-shaped record + marker decode under Build 8, legacy-field
+  roundtrip/CSV placement, demo record shape incl. failure
+  roundtrip). All touched device sources parse clean.
+
+SHIP — COMPLETED 2026-12-30:
+- **CI.** Push run **52738519660** acquired a runner after
+  ~6 min queued and went GREEN on the first attempt (the
+  queue-cancellation roulette of Builds 5–7 did not bite).
+  Artifact downloaded to exp01-artifacts/harness-52738519660/.
+- **Prepare** (prepare_harness.py 8 harness-52738519660): all
+  plist/DT checks ok (iphoneos26.5, Xcode 2660); packages
+  re-verified byte-identical — A1: 22 files, 1,074,717,064 B;
+  A2: 22 files, 1,074,714,679 B (44 files, 2,149,431,743 B).
+- **Sign**: zsign ONCE, no -e, profile WB4VFHLT34.
+  **Entitlement verified inside the finished IPA**: embedded
+  profile UUID 0e0c1a73-…,
+  com.apple.developer.kernel.increased-memory-limit = **True**,
+  application-identifier
+  S653V383ND.com.andrepato.draftspike-harness,
+  CFBundleVersion 8, Payload only (84 files). IPA
+  `DraftSpikeHarness-8.ipa` — **2,049,015,195 B**.
+- **Upload**: buildUpload 0f8112e1-12c2-4f3f-aa0a-33eb91ebfb99,
+  31 chunk operations, commit 200, assetDeliveryState COMPLETE,
+  zero errors (one Apple-side warning, 90725: iOS 26.5 SDK —
+  from April 2027 uploads need the iOS 27 SDK; informational).
+  Apple processing took ~36 min to produce the build record.
+- **VALID**: build id 0f8112e1-12c2-4f3f-aa0a-33eb91ebfb99,
+  version 1.0 (8), uploaded 2026-12-30, processingState
+  **VALID**, usesNonExemptEncryption=false (finalize PATCH 409
+  "already set", as on Builds 1–7), **TestFlight expiry
+  2027-03-30**. Assigned to Internal Testers (204, group
+  fb283a29); buildBetaDetail internalBuildState =
+  **IN_BETA_TESTING**; André's tester record **INSTALLED**.
+
+**André's device steps**: update DraftSpikeHarness to Build 8
+in TestFlight — NO delete/reinstall needed (the cold-install
+GPU experiment is over; Build 8's warm-up is Build 6's ANE
+staged load, the last known-good) → open the app and let the
+warm-up finish ("fully warm — all models resident") → run the
+demo Generate with your own prompt (it must complete and show
+the final image) → Share **runs.csv** and **cell-log.txt** back
+(Results section, one file at a time). The runs.csv should now
+show, for the first time, a **DEMO row with run_kind "demo"**
+carrying the demo's total_ms / TTFP / footprint — plus the
+LOAD-A1 row (load_cold 0 on an update launch) with
+load_stage1_ms as the time-to-ready against Build 5's ~70 s.
