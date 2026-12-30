@@ -20,7 +20,18 @@
 #                                          check that our pipeline
 #                                          reproduces it)
 #   A2  SD-Turbo   256²  6-bit  batch-1   + TAESD swap on device
-#   A3  SD-Turbo   256²  4-bit  batch-1   + TAESD swap on device
+#   A3  LCM SD 1.5 512²  6-bit  batch-1   + TAESD swap on device
+#                                          (REASSIGNED 2026-12-30 by
+#                                          André: A3 was "SD-Turbo
+#                                          256² 4-bit" in the original
+#                                          Exp-01 table — that slot was
+#                                          never converted. A3 is now
+#                                          the canonical LCM-distilled
+#                                          SD 1.5 checkpoint,
+#                                          latent-consistency/lcm-sd1.5,
+#                                          same contract family as A1:
+#                                          SPLIT_EINSUM, CPU_AND_NE,
+#                                          batch-1.)
 #   B1  Tiny-SD    256²  6-bit  batch-2   + TAESD swap on device
 #   B2  Tiny-SD    256²  4-bit  batch-2   + TAESD swap on device
 #   C1  SD1.5 LCM  512²  6-bit  batch-2   + TAESD swap on device
@@ -36,7 +47,7 @@ ID="${1:?candidate id required (A1 A2 A3 B1 B2 C1)}"
 case "$ID" in
   A1) MODEL="stabilityai/sd-turbo";            LAT=48; BITS=6; BATCH1="--unet-batch-one" ;;
   A2) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=6; BATCH1="--unet-batch-one" ;;
-  A3) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=4; BATCH1="--unet-batch-one" ;;
+  A3) MODEL="latent-consistency/lcm-sd1.5";    LAT=64; BITS=6; BATCH1="--unet-batch-one" ;;
   B1) MODEL="segmind/tiny-sd";                 LAT=32; BITS=6; BATCH1="" ;;
   B2) MODEL="segmind/tiny-sd";                 LAT=32; BITS=4; BATCH1="" ;;
   C1) MODEL="Lykon/dreamshaper-8-lcm";         LAT=64; BITS=6; BATCH1="" ;;

@@ -62,7 +62,9 @@ def main():
     # tensor to both pipelines, at the candidate's native resolution
     # (the compiled packages are fixed-size; a 512px reference against
     # a 384px package also compares different compositions).
-    size = {"A1": 384, "A2": 256, "A3": 256,
+    # A3 reassigned 2026-12-30 (André): LCM SD 1.5 at 512² (was the
+    # never-converted SD-Turbo 256² 4-bit slot).
+    size = {"A1": 384, "A2": 256, "A3": 512,
             "B1": 256, "B2": 256, "C1": 512}[args.candidate]
     report["size"] = size
     report["shared_latents"] = True
@@ -76,6 +78,17 @@ def main():
             pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
         else:
             pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
+        # Record the reference scheduler's effective config (esp.
+        # original_inference_steps) — the Swift pipeline's LCM wiring
+        # is audited against exactly this (Build 9 finding, 2026-12-30).
+        try:
+            report["reference_scheduler"] = {
+                "class": type(pipe.scheduler).__name__,
+                "config": json.loads(
+                    json.dumps(dict(pipe.scheduler.config), default=str)),
+            }
+        except Exception as e:
+            report["reference_scheduler"] = {"error": str(e)}
         g = torch.Generator("cpu").manual_seed(FIXED_SEED)
         latents = torch.randn((1, pipe.unet.config.in_channels,
                                size // 8, size // 8), generator=g)
