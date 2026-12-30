@@ -51,7 +51,7 @@ def main():
     REFERENCE = {
         "A1": ("stabilityai/sd-turbo", 4, 0.0, "lcm"),
         "A2": ("stabilityai/sd-turbo", 4, 0.0, "lcm"),
-        "A3": ("latent-consistency/lcm-sd1.5", 4, 1.5, "lcm"),
+        "A3": ("SimianLuo/LCM_Dreamshaper_v7", 4, 1.5, "lcm"),
         "B1": ("segmind/tiny-sd", 8, 7.5, "dpm"),
         "B2": ("segmind/tiny-sd", 8, 7.5, "dpm"),
         "C1": ("Lykon/dreamshaper-8-lcm", 4, 1.5, "lcm"),

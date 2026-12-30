@@ -27,9 +27,10 @@
 #                                          Exp-01 table — that slot was
 #                                          never converted. A3 is now
 #                                          the canonical LCM-distilled
-#                                          SD 1.5 checkpoint,
-#                                          latent-consistency/lcm-sd1.5,
-#                                          same contract family as A1:
+#                                          SD 1.5 checkpoint (see the
+#                                          A3 line below for the exact
+#                                          checkpoint + why), same
+#                                          contract family as A1:
 #                                          SPLIT_EINSUM, CPU_AND_NE,
 #                                          batch-1.)
 #   B1  Tiny-SD    256²  6-bit  batch-2   + TAESD swap on device
@@ -47,7 +48,15 @@ ID="${1:?candidate id required (A1 A2 A3 B1 B2 C1)}"
 case "$ID" in
   A1) MODEL="stabilityai/sd-turbo";            LAT=48; BITS=6; BATCH1="--unet-batch-one" ;;
   A2) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=6; BATCH1="--unet-batch-one" ;;
-  A3) MODEL="latent-consistency/lcm-sd1.5";    LAT=64; BITS=6; BATCH1="--unet-batch-one" ;;
+  # latent-consistency/lcm-sd1.5 does NOT exist (HF API: 401
+  # Repository Not Found, from this VM and from the CI runner,
+  # run 52743642889). Per the task's fallback clause, A3 uses the
+  # LCM authors' canonical full LCM SD 1.5 checkpoint instead:
+  # SimianLuo/LCM_Dreamshaper_v7 (LatentConsistencyModelPipeline,
+  # SD 1.5 architecture, LCMScheduler original_inference_steps=50),
+  # pinned at revision a85df6a8bd976cdd08b4fd8f3b73f229c9e54df5
+  # (HF main, 2026-12-30).
+  A3) MODEL="SimianLuo/LCM_Dreamshaper_v7";    LAT=64; BITS=6; BATCH1="--unet-batch-one" ;;
   B1) MODEL="segmind/tiny-sd";                 LAT=32; BITS=6; BATCH1="" ;;
   B2) MODEL="segmind/tiny-sd";                 LAT=32; BITS=4; BATCH1="" ;;
   C1) MODEL="Lykon/dreamshaper-8-lcm";         LAT=64; BITS=6; BATCH1="" ;;
