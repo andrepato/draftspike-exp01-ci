@@ -3,40 +3,37 @@ import CoreML
 import StableDiffusion
 import UIKit
 
-/// Experiment 01 harness engine — Build 7.
+/// Experiment 01 harness engine — Build 8.
 ///
-/// Build 7 changes (André's orders 2026-12-27: "generating within
-/// 20 s of a cold install", plus per-file export):
-///  - GPU-FIRST BRIDGE (BridgeStateMachine in Exp01Core pins the
-///    transitions): stage 0 loads the pipeline with .cpuAndGPU —
-///    Metal compiles in seconds where a cold ANE compile of the
-///    623 MB UNet cannot reach 20 s on the A15 — and the app is
-///    ready-to-generate when GPU stage 1 lands. load_gpu_ready_ms
-///    on the LOAD record is load start → that moment, the figure
-///    the 20 s goal is judged on. The ANE pipeline then warms in
-///    the BACKGROUND (first completed generation, or 20 s idle):
-///    the GPU pipeline is UNLOADED FIRST and only then does the
-///    ANE staged load (Build 6's, unchanged) run — the two UNets
-///    are never resident together, because ~930 MB of weights per
-///    pipeline plus activations would peak far above the proven
-///    single-pipeline load peak on the 4 GB phone. A Generate
-///    tapped during the swap ABORTS it (GPU reloads in seconds,
-///    the tap generates there; the ANE compile cache persists so
-///    the next warm is faster), a generation already running
-///    finishes on the pipeline it started, and an ANE-load
-///    failure degrades to staying on GPU with a clear log line —
-///    never a crash, never a retry loop.
-///  - load_cold on the LOAD record: true only when the launch
-///    found an empty results store (genuine first launch), so a
-///    delete + reinstall test is provably cold.
-///  - EXPORT: the results zip is REMOVED (André: the PNGs blew
-///    past the 25 MB chat upload limit). The Results section now
-///    shares runs.csv and cell-log.txt individually, in place;
-///    every tap confirms visibly, including the empty-file case.
-///  - VAEEncoder: verified NOT shipped by either bundled package
-///    (A1/A2 carry TextEncoder/Unet/VAEDecoder only), so the
-///    vendored init already creates no encoder and stage 2 never
-///    loads one — nothing to exclude.
+/// Build 8 changes (André's order 2026-12-30, after Build 7
+/// crashed on his cold-install test and Claude + Codex reviewed
+/// the code line by line at 5bb4f47):
+///  - THE GPU BRIDGE IS REMOVED, ENTIRELY. Build 7's stage-0
+///    .cpuAndGPU pipeline aborted inside Apple's MPSGraph on the
+///    first UNet prediction (EXC_CRASH/SIGABRT, 33 s after
+///    launch, iPhone 13 — crashlog-build7-2026-12-30/VERDICT.md):
+///    the palettised ANE-converted UNet violates an MPSGraph
+///    tensor-layout invariant and the framework abort()s, which
+///    no Swift do/catch can intercept. The load path below is
+///    Build 6's, restored exactly: .cpuAndNeuralEngine staged
+///    load, nothing else. BridgeStateMachine, the ANE warm/swap,
+///    degradedGPU and the GPU load-marker phase are all gone —
+///    no GPU-configured pipeline is constructed anywhere in the
+///    app. (RunRecord.loadGpuReadyMs survives in the schema as a
+///    legacy, always -1 field so Build 7 records round-trip and
+///    no runs.csv column moves.)
+///  - KEPT from Build 7: per-file result shares (Share runs.csv /
+///    Share cell-log.txt; the zip export stays gone) and the
+///    load_cold flag on the LOAD record.
+///  - DEMO RUN RECORD (evidence gap both reviewers flagged):
+///    runDemo previously wrote NO RunRecord and NO run marker —
+///    the Build 7 crash, which happened inside the demo's first
+///    generation, left no runs.csv trail at all. The demo now
+///    writes a run marker before generating (a mid-demo kill is
+///    recovered at next launch as a "killed" DEMO record, exactly
+///    like a cell run) and appends a full RunRecord with
+///    run_kind "demo" — step times, TAESD times, previews, TTFP,
+///    footprint peak, thermal, total, failure — when it finishes.
 ///
 /// Experiment 01 harness engine — Build 6.
 ///
@@ -152,16 +149,6 @@ final class HarnessEngine: ObservableObject {
         private(set) var stage2InProgress = false
         private(set) var stage2Error: String?
         private var loadGeneration = 0
-        // Build 7 bridge state: the state machine (transitions
-        // pinned host-side in Exp01Core), which pipeline kind the
-        // stored pipeline is, the swap-abort flag a Generate sets
-        // during warmingANE, and the in-flight bridge's load
-        // context (timings + sampler + cold flag) that the LOAD
-        // record is eventually written from.
-        private var bridge = BridgeStateMachine()
-        private(set) var activeKind: PipelineKind?
-        private var abortSwap = false
-        private var bridgeContext: BridgeLoadContext?
 
         /// Begin a load; returns its generation number.
         @discardableResult
@@ -177,12 +164,10 @@ final class HarnessEngine: ObservableObject {
             lock.unlock()
             return generation
         }
-        func store(pipeline: StableDiffusionPipeline, taesd: TAESDPreviewDecoder?,
-                   kind: PipelineKind) {
+        func store(pipeline: StableDiffusionPipeline, taesd: TAESDPreviewDecoder?) {
             lock.lock()
             self.pipeline = pipeline
             self.taesd = taesd
-            self.activeKind = kind
             loadInProgress = false
             lock.unlock()
         }
@@ -192,82 +177,7 @@ final class HarnessEngine: ObservableObject {
             loadError = message
             pipeline = nil
             taesd = nil
-            activeKind = nil
-            bridge.send(.gpuLoadFailed)
             lock.unlock()
-        }
-
-        // MARK: Build 7 bridge plumbing
-
-        func bridgePhase() -> BridgePhase {
-            lock.lock(); defer { lock.unlock() }
-            return bridge.phase
-        }
-        /// Send an event to the bridge machine; returns the new
-        /// phase. Invalid events are no-ops by design.
-        @discardableResult
-        func bridgeSend(_ event: BridgeEvent) -> BridgePhase {
-            lock.lock(); defer { lock.unlock() }
-            return bridge.send(event)
-        }
-        /// A Generate arrived during warmingANE: tell the machine
-        /// (warmingANE → loadingGPU) and flag the warm task to
-        /// discard its ANE attempt at the next stage boundary and
-        /// reload the GPU pipeline instead.
-        func requestSwapAbort() {
-            lock.lock(); defer { lock.unlock() }
-            guard bridge.phase == .warmingANE else { return }
-            bridge.send(.generateRequestedWhileWarming)
-            abortSwap = true
-        }
-        func swapAbortRequested() -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            return abortSwap
-        }
-        /// Remove the stored pipeline so the ANE warm can load into
-        /// a single-pipeline memory budget. The TAESD decoder STAYS
-        /// stored (it is shared by both pipeline kinds and is not
-        /// part of the swap). Bumps the load generation so the GPU
-        /// pipeline's background stage-2 task recognises itself as
-        /// superseded. Returns the removed pipeline for unloading.
-        func takeActivePipelineForSwap() -> StableDiffusionPipeline? {
-            lock.lock(); defer { lock.unlock() }
-            let old = pipeline
-            pipeline = nil
-            activeKind = nil
-            loadInProgress = true
-            abortSwap = false
-            loadGeneration += 1
-            return old
-        }
-        func isCurrentGeneration(_ generation: Int) -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            return generation == loadGeneration
-        }
-        func setBridgeContext(_ context: BridgeLoadContext?) {
-            lock.lock(); defer { lock.unlock() }
-            bridgeContext = context
-        }
-        func currentBridgeContext() -> BridgeLoadContext? {
-            lock.lock(); defer { lock.unlock() }
-            return bridgeContext
-        }
-        /// The TAESD decoder currently stored (shared across the
-        /// swap — takeActivePipelineForSwap deliberately keeps it).
-        func currentTAESD() -> TAESDPreviewDecoder? {
-            lock.lock(); defer { lock.unlock() }
-            return taesd
-        }
-        /// The launch's gpu-ready figure, remembered so a re-warm
-        /// after an abort can carry it into its own record.
-        private var lastGpuReadyMsValue: Double = -1
-        func rememberGpuReadyMs(_ ms: Double) {
-            lock.lock(); defer { lock.unlock() }
-            lastGpuReadyMsValue = ms
-        }
-        func lastGpuReadyMs() -> Double {
-            lock.lock(); defer { lock.unlock() }
-            return lastGpuReadyMsValue
         }
         /// Mark stage 2 running for `generation`. False when the
         /// generation is no longer current (superseded load).
@@ -291,20 +201,14 @@ final class HarnessEngine: ObservableObject {
             lock.lock(); defer { lock.unlock() }
             return loadGeneration
         }
-        /// The package the current load/bridge belongs to (set by
-        /// beginLoad, kept across the swap).
-        func loadPackageID() -> String? {
-            lock.lock(); defer { lock.unlock() }
-            return packageID
-        }
         func stage2State() -> (inProgress: Bool, error: String?) {
             lock.lock(); defer { lock.unlock() }
             return (stage2InProgress, stage2Error)
         }
-        func snapshot() -> (pipeline: StableDiffusionPipeline, taesd: TAESDPreviewDecoder?, packageID: String, kind: PipelineKind)? {
+        func snapshot() -> (pipeline: StableDiffusionPipeline, taesd: TAESDPreviewDecoder?, packageID: String)? {
             lock.lock(); defer { lock.unlock() }
-            guard let pipeline, let packageID, let activeKind else { return nil }
-            return (pipeline, taesd, packageID, activeKind)
+            guard let pipeline, let packageID else { return nil }
+            return (pipeline, taesd, packageID)
         }
         func state() -> (warmPackageID: String?, loading: Bool, error: String?) {
             lock.lock(); defer { lock.unlock() }
@@ -314,42 +218,9 @@ final class HarnessEngine: ObservableObject {
             lock.lock(); defer { lock.unlock() }
             let old = pipeline
             pipeline = nil; taesd = nil; packageID = nil; loadError = nil
-            activeKind = nil
             stage2InProgress = false; stage2Error = nil
-            abortSwap = false
-            bridgeContext = nil
-            bridge.send(.reset)
-            loadGeneration += 1   // invalidate any pending stage 2 / warm
+            loadGeneration += 1   // invalidate any pending stage 2
             return old
-        }
-    }
-
-    /// Everything one bridge load accumulates before its LOAD
-    /// record can be written: when it started, whether the launch
-    /// was cold, the footprint sampler running across the WHOLE
-    /// bridge window (GPU load → swap → ANE settle — the brief's
-    /// peak must cover the swap), the GPU-ready figure, and the
-    /// ANE staged-load breakdown. Created by the stage-0 load,
-    /// consumed by whichever path settles the bridge (ANE warm
-    /// success / failure / abort) and writes the record. A re-warm
-    /// after an abort gets a fresh context whose sampler covers
-    /// the warm window only; it carries the original gpuReadyMs
-    /// forward so the figure is never lost.
-    final class BridgeLoadContext {
-        let packageID: String
-        let loadStart: Date
-        let cold: Bool
-        let sampler: LoadFootprintSampler
-        var gpuReadyMs: Double = -1
-        var aneStage1Ms: Double = -1
-        var aneStage2Ms: Double = -1
-        let aneBook = LoadTimingBook()
-        init(packageID: String, loadStart: Date, cold: Bool,
-             sampler: LoadFootprintSampler) {
-            self.packageID = packageID
-            self.loadStart = loadStart
-            self.cold = cold
-            self.sampler = sampler
         }
     }
 
@@ -391,15 +262,6 @@ final class HarnessEngine: ObservableObject {
     /// Candidate whose load was recovered as killed at launch —
     /// auto pre-warm is blocked for it (manual Retry only).
     private var recoveredLoadCandidateID: String? = nil
-    /// Build 7: candidate whose BACKGROUND ANE WARM was recovered
-    /// as killed at launch. The GPU bridge still pre-warms (the
-    /// app was already generating when it died), but the ANE warm
-    /// is paused for this candidate for this launch only — no
-    /// warm crash-loop; the next clean launch warms again.
-    private var aneWarmKilledCandidateID: String? = nil
-    private var aneWarmSuppressionLogged = false
-    /// The 20 s idle trigger for the ANE warm, armed at GPU-ready.
-    private var aneIdleTask: Task<Void, Never>? = nil
     private var warmStartedAt: Date? = nil
     private var warmTimer: Timer? = nil
     private var demoStartedAt: Date? = nil
@@ -417,19 +279,9 @@ final class HarnessEngine: ObservableObject {
         // loaded in place from the app bundle (PackageDiscovery).
         completedRuns = recorder.loadRecords().count
         if let recovered = recorder.recoveredLoadMarker {
-            if recovered.phase == "ane" {
-                // Build 7: the previous process ended during the
-                // BACKGROUND ANE warm — the GPU bridge was already
-                // serving generations. Do NOT block the pre-warm;
-                // only pause this candidate's ANE warm for this
-                // launch (see aneWarmKilledCandidateID).
-                aneWarmKilledCandidateID = recovered.candidateID
-                recorder.logCell("ANE warm paused for \(recovered.candidateID) this launch: previous launch ended during the warm (marker recovered) — GPU bridge only; relaunch to retry the warm")
-            } else {
-                recoveredLoadCandidateID = recovered.candidateID
-                warmFailure = recovered.killedLoadRecord().failure
-                warmStage = "Previous load was killed — not auto-retrying"
-            }
+            recoveredLoadCandidateID = recovered.candidateID
+            warmFailure = recovered.killedLoadRecord().failure
+            warmStage = "Previous load was killed — not auto-retrying"
         }
         refreshPackages()
         // Pre-warm at launch (unless this package's load was just
@@ -468,7 +320,6 @@ final class HarnessEngine: ObservableObject {
             demoSteps = selectedSteps
         }
         guard !isBusy else { return }
-        aneIdleTask?.cancel()
         let state = box.state()
         if state.warmPackageID == selectedPackageID { return }
         if let old = box.clear() {
@@ -505,7 +356,7 @@ final class HarnessEngine: ObservableObject {
         }
     }
 
-    // MARK: - Results export (Build 7: per-file shares, no zip)
+    // MARK: - Results export (Build 7 per-file shares, kept by Build 8)
 
     enum FileExportOutcome {
         case ready(url: URL, bytes: Int64)
@@ -552,10 +403,7 @@ final class HarnessEngine: ObservableObject {
     /// cause). The peak lands in the load RunRecord's
     /// peakFootprintBytes — the resident-footprint evidence for
     /// the 4 GB iPhone 13.
-    // Internal (not private) because BridgeLoadContext — also
-    // nested here — stores one and takes one in its init; a
-    // private type cannot appear in an internal member's signature.
-    final class LoadFootprintSampler {
+    private final class LoadFootprintSampler {
         private var peak: Int64 = 0
         private var running = false
         private let lock = NSLock()
@@ -639,8 +487,7 @@ final class HarnessEngine: ObservableObject {
     // MARK: - Pre-warm (load once, keep resident)
 
     /// Manual Retry — the ONLY way to re-attempt a load whose
-    /// previous attempt was recovered as killed at launch. Build 7:
-    /// Retry re-runs the FULL bridge (GPU stage 0 → ANE warm).
+    /// previous attempt was recovered as killed at launch.
     func retryPrewarm() {
         recoveredLoadCandidateID = nil
         warmFailure = nil
@@ -651,223 +498,115 @@ final class HarnessEngine: ObservableObject {
         guard let pkg = selectedPackage else { return }
         let state = box.state()
         if state.loading || state.warmPackageID == pkg.id { return }
-        aneIdleTask?.cancel()
         isLoadingPipeline = true
         isWarm = false
         warmFailure = nil
-        warmStage = "Loading \(pkg.id) — GPU bridge first…"
+        warmStage = "Loading \(pkg.id) pipeline (ANE compile)…"
         warmStartedAt = Date()
         warmElapsedText = "0.0s"
         startWarmTimer()
-        recorder.logCell("prewarm start: \(pkg.id) \(pkg.spec.modelLabel) (Build 7 GPU-first bridge, cold launch: \(recorder.isColdLaunch))")
+        recorder.logCell("prewarm start: \(pkg.id) \(pkg.spec.modelLabel) (cold launch: \(recorder.isColdLaunch))")
         let box = self.box
         let recorder = self.recorder
         Task.detached(priority: .userInitiated) { [weak self] in
-            let ok = await Self.performBridgeLoad(pkg: pkg, box: box, recorder: recorder)
+            let ok = await Self.performLoad(pkg: pkg, box: box, recorder: recorder)
             guard let self else { return }
-            if ok {
-                await MainActor.run {
+            await MainActor.run {
+                self.isLoadingPipeline = false
+                self.stopWarmTimer()
+                if ok {
                     self.isWarm = true
-                    self.armAneIdleTimer(pkg: pkg)
-                }
-            } else if box.bridgePhase() != .failed {
-                // Superseded by a newer load (package switch): it
-                // narrates itself; leave the UI alone.
-                return
-            } else {
-                await MainActor.run {
-                    self.isLoadingPipeline = false
-                    self.stopWarmTimer()
+                    self.warmStage = "\(pkg.id) warm — ready, generation starts instantly"
+                    if let started = self.warmStartedAt {
+                        self.warmElapsedText = String(format: "loaded in %.1fs", Date().timeIntervalSince(started))
+                    }
+                } else {
                     self.warmFailure = box.state().error ?? "pipeline load failed"
                     self.warmStage = "Load failed"
                 }
-                return
             }
-            // Watch the bridge phases and narrate them until the
-            // bridge settles (ANE resident / degraded / failed) or
-            // the package changes under us. The phase text is the
-            // in-app visibility André asked for: GPU-ready is NOT
-            // "fully warm", and the swap gap says what it is.
-            var lastPhase: BridgePhase = .loadingGPU
-            var phaseStartedAt = Date()
-            while true {
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                if box.loadPackageID() != pkg.id {
-                    return  // a newer load owns the box; it narrates itself
+            // Build 6: stage 1 landing made the app ready (above);
+            // when the background stage 2 (VAE) settles, say so —
+            // the status then distinguishes "ready" from "fully
+            // resident". A stage-2 failure changes nothing visible:
+            // generation still works, the VAE retries at decode.
+            if ok {
+                while box.stage2State().inProgress {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if box.state().warmPackageID != pkg.id { return }
                 }
-                let phase = box.bridgePhase()
-                if phase != lastPhase {
-                    lastPhase = phase
-                    phaseStartedAt = Date()
-                    await MainActor.run { self.warmStartedAt = phaseStartedAt }
-                }
-                let warmSuppressed = await MainActor.run { self.aneWarmKilledCandidateID == pkg.id }
-                let done: Bool
-                switch phase {
-                case .loadingGPU:
-                    done = false
-                    await MainActor.run {
-                        self.isLoadingPipeline = true
-                        self.warmStage = "Loading \(pkg.id) — GPU bridge first…"
+                let stage2 = box.stage2State()
+                await MainActor.run {
+                    if self.isWarm, self.selectedPackageID == pkg.id,
+                       stage2.error == nil {
+                        self.warmStage = "\(pkg.id) fully warm — all models resident"
                     }
-                case .readyGPU:
-                    // With the warm paused (killed-warm recovery)
-                    // the bridge never leaves readyGPU this launch —
-                    // narrate once and stop watching.
-                    done = warmSuppressed
-                    await MainActor.run {
-                        self.isLoadingPipeline = false
-                        self.isWarm = true
-                        self.warmStage = warmSuppressed
-                            ? "\(pkg.id) ready on GPU — ANE warm paused this launch (previous warm was killed; relaunch to retry)"
-                            : "\(pkg.id) ready on GPU — generation is live; ANE pipeline warming in the background"
-                    }
-                case .warmingANE:
-                    done = false
-                    await MainActor.run {
-                        self.isLoadingPipeline = true
-                        self.warmStage = "Swapping to the ANE pipeline… (GPU unloaded; a Generate tap falls back to GPU)"
-                    }
-                case .recoveringGPU:
-                    done = false
-                    await MainActor.run {
-                        self.isLoadingPipeline = true
-                        self.warmStage = "ANE warm failed — restoring the GPU pipeline…"
-                    }
-                case .readyANE:
-                    done = true
-                    await MainActor.run {
-                        self.isLoadingPipeline = false
-                        self.stopWarmTimer()
-                        self.isWarm = true
-                        self.warmStage = "\(pkg.id) fully warm — ANE pipeline resident"
-                    }
-                case .degradedGPU:
-                    done = true
-                    await MainActor.run {
-                        self.isLoadingPipeline = false
-                        self.stopWarmTimer()
-                        self.isWarm = true
-                        self.warmStage = "\(pkg.id) ready on GPU — ANE warm failed, staying on GPU this launch (see cell log)"
-                    }
-                case .failed:
-                    done = true
-                    await MainActor.run {
-                        self.isLoadingPipeline = false
-                        self.stopWarmTimer()
-                        self.warmFailure = box.state().error ?? "pipeline load failed"
-                        self.warmStage = "Load failed"
-                    }
-                case .idle:
-                    done = true
-                }
-                if done { return }
-            }
-        }
-    }
-
-    /// Arm the 20 s idle trigger for the ANE warm. If the user is
-    /// mid-generation when it fires it does nothing — the
-    /// generation-completed hook fires the warm instead.
-    private func armAneIdleTimer(pkg: DiscoveredPackage) {
-        aneIdleTask?.cancel()
-        aneIdleTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
-            guard let self, !Task.isCancelled else { return }
-            await MainActor.run {
-                if !self.isBusy {
-                    self.startAneWarm(trigger: .idleTimeout, pkg: pkg)
                 }
             }
         }
     }
 
-    /// Called whenever a demo/cell activity fully completes (the
-    /// engine's busy flag clears). On the GPU pipeline this is the
-    /// ANE warm's primary trigger.
-    func noteGenerationActivityCompleted() {
-        guard let pkg = selectedPackage,
-              box.snapshot()?.packageID == pkg.id else { return }
-        startAneWarm(trigger: .generationCompleted, pkg: pkg)
-    }
-
-    /// Begin the background ANE warm if the bridge is in readyGPU
-    /// and this candidate's warm is not paused (killed-warm
-    /// recovery). The state machine arbitrates: if the phase is
-    /// not readyGPU the event is a no-op and no task is launched.
-    private func startAneWarm(trigger: BridgeEvent, pkg: DiscoveredPackage) {
-        // The warm target must be the pipeline actually resident
-        // (a stale idle timer for a previous package must not
-        // start a warm for the wrong package).
-        guard box.snapshot()?.packageID == pkg.id else { return }
-        guard aneWarmKilledCandidateID != pkg.id else {
-            if !aneWarmSuppressionLogged {
-                aneWarmSuppressionLogged = true
-                recorder.logCell("ANE warm not started for \(pkg.id): paused this launch (previous launch ended during the warm)")
-            }
-            return
-        }
-        guard box.bridgeSend(trigger) == .warmingANE else { return }
-        recorder.logCell("ANE warm triggered (\(trigger == .generationCompleted ? "generation completed" : "20 s idle")) for \(pkg.id)")
-        let box = self.box
-        let recorder = self.recorder
-        Task.detached(priority: .utility) {
-            await Self.performAneWarm(pkg: pkg, box: box, recorder: recorder)
-        }
-    }
-
-    /// Stage 0 of the bridge: load the pipeline with GPU compute
-    /// units and make the app ready-to-generate on it. Writes the
-    /// load marker (phase "gpu", flushed) BEFORE the load; clears
-    /// it when GPU stage 1 lands. Returns true at GPU-ready — the
-    /// ANE warm continues in the background under the bridge
-    /// context created here, and the LOAD record is written by
-    /// whichever path settles the bridge (see performAneWarm); a
-    /// stage-0 failure writes a "load-failed" record immediately.
-    nonisolated static func performBridgeLoad(pkg: DiscoveredPackage,
-                                              box: PipelineBox,
-                                              recorder: RunRecorder) async -> Bool {
-        if box.snapshot()?.packageID == pkg.id,
-           box.bridgePhase().activeKind != nil { return true }
+    /// The load itself, run off the main actor. Writes the
+    /// load-in-progress marker (flushed) BEFORE the load starts,
+    /// logs footprint before/after, clears the marker when stage 1
+    /// lands (success) or on a thrown stage-1 error — a process
+    /// kill during stage 1 is the only path that leaves it behind,
+    /// which is the point.
+    ///
+    /// Build 6: the load is STAGED and PARALLEL (LoadPlan in
+    /// Exp01Core pins the split). Stage 1 loads text encoder +
+    /// UNet concurrently (vendored loadStage1Resources) while the
+    /// TAESD decoder loads alongside on its own task; when stage 1
+    /// lands the pipeline is stored and this function returns —
+    /// the app is ready to generate. Stage 2 (VAE decoder) then
+    /// loads in the background; a generation that reaches final
+    /// decode first waits for it inside the vendored
+    /// decodeToImages(). The LOAD run record is written by the
+    /// stage-2 completion (its total_ms spans load start → stage
+    /// 2 settled, comparable to Build 5's single figure); the
+    /// stage-1 line is already in the cell log before that, so a
+    /// kill during stage 2 still leaves the stage-1 evidence.
+    nonisolated static func performLoad(pkg: DiscoveredPackage,
+                                        box: PipelineBox,
+                                        recorder: RunRecorder) async -> Bool {
+        if box.state().warmPackageID == pkg.id { return true }
         let generation = box.beginLoad(packageID: pkg.id)
-        // A fresh bridge load restarts the machine — the box may
-        // still hold a previous package's terminal phase (the
-        // ensureWarm cross-package path reaches here without a
-        // clear()).
-        box.bridgeSend(.reset)
-        box.bridgeSend(.start)
         let footprintBefore = physFootprintBytes()
         recorder.markLoadStarted(LoadMarker(
             candidateID: pkg.id,
             startedAt: ISO8601DateFormatter().string(from: Date()),
-            footprintBeforeBytes: footprintBefore,
-            phase: "gpu"))
+            footprintBeforeBytes: footprintBefore))
         ContinuedProcessing.load.submit(
             title: "Warming up DraftSpike",
-            subtitle: "Loading \(pkg.id) model (GPU first)…",
+            subtitle: "Loading \(pkg.id) model…",
             totalUnits: 100,
             log: { recorder.logCell($0) })
         ContinuedProcessing.load.stateProvider = {
-            let phase = box.bridgePhase()
-            return (active: phase == .loadingGPU,
-                    finished: phase.activeKind != nil)
+            let s = box.state()
+            return (active: s.loading, finished: s.warmPackageID == pkg.id)
         }
         let loadStart = Date()
-        // The footprint sampler runs from here until the bridge
-        // SETTLES (ANE resident / degraded / abort-restored) — the
-        // recorded peak covers the GPU load AND the swap window.
+        // Build 5: sample phys_footprint THROUGH the load so the
+        // load record carries a real peak, not just before/after.
+        // Build 6: the sampler runs until stage 2 settles, so the
+        // recorded peak covers the parallel stage-1 spike AND the
+        // background VAE load.
         let sampler = LoadFootprintSampler()
         sampler.start()
-        let context = BridgeLoadContext(packageID: pkg.id, loadStart: loadStart,
-                                        cold: recorder.isColdLaunch, sampler: sampler)
-        box.setBridgeContext(context)
         let book = LoadTimingBook()
         do {
-            let pipeline = try makePipeline(pkg: pkg, units: .cpuAndGPU)
+            let mlConfig = MLModelConfiguration()
+            mlConfig.computeUnits = .cpuAndNeuralEngine
+            // reduceMemory FALSE (Build 5): with true the vendored
+            // loadResources() only prewarms (each model loads then
+            // unloads), so every tap reloaded TE → UNet → VAE.
+            // With false, loaded models STAY loaded in the box.
+            let pipeline = try StableDiffusionPipeline(
+                resourcesAt: pkg.url, controlNet: [],
+                configuration: mlConfig, disableSafety: true,
+                reduceMemory: false)
 
-            // GPU stage 1: TE + UNet in parallel, TAESD alongside —
-            // the same split as the ANE load, so "ready" means the
-            // same thing on both pipeline kinds.
+            // — Stage 1: TE + UNet in parallel, TAESD alongside —
             let taesdStart = Date()
             let taesdTask = Task.detached(priority: .userInitiated) {
                 pkg.hasTAESD
@@ -885,71 +624,76 @@ final class HarnessEngine: ObservableObject {
             if pkg.hasTAESD {
                 book.record(.taesd, ms: Date().timeIntervalSince(taesdStart) * 1000)
             }
-            let gpuStage1Ms = Date().timeIntervalSince(stage1Start) * 1000
-            let gpuReadyMs = Date().timeIntervalSince(loadStart) * 1000
-            context.gpuReadyMs = gpuReadyMs
-            box.rememberGpuReadyMs(gpuReadyMs)
+            let stage1Ms = Date().timeIntervalSince(stage1Start) * 1000
 
-            // A package switch mid-load supersedes this load: drop
-            // what we built and let the newer load own the box.
-            guard box.isCurrentGeneration(generation) else {
-                pipeline.unloadResources()
-                _ = sampler.stop()
-                if box.currentBridgeContext() === context {
-                    box.setBridgeContext(nil)
-                }
-                recorder.logCell("GPU bridge load for \(pkg.id) superseded by a newer load — discarded")
-                return false
-            }
-            box.store(pipeline: pipeline, taesd: taesd, kind: .gpu)
-            box.bridgeSend(.gpuLoadSucceeded)
+            // Ready to generate from this line on.
+            box.store(pipeline: pipeline, taesd: taesd)
             recorder.clearLoadMarker()
-            let footprintGPU = physFootprintBytes()
-            recorder.logCell(String(format: "pipeline GPU bridge READY: gpu_ready %.0f ms (stage 1 %.0f ms) [%@], footprint before %d, after GPU stage 1 %d bytes — generation is LIVE on GPU; ANE warm will follow in the background", gpuReadyMs, gpuStage1Ms, book.formatted(), footprintBefore, footprintGPU))
+            let footprintStage1 = physFootprintBytes()
+            recorder.logCell(String(format: "pipeline stage 1 OK (ready to generate): %.0f ms [%@], footprint before %d, after stage 1 %d bytes (RESIDENT, reduceMemory off; VAE loading in background)", stage1Ms, book.formatted(), footprintBefore, footprintStage1))
             ContinuedProcessing.load.update(completedUnits: 100, totalUnits: 100,
-                                            subtitle: "\(pkg.id) ready (GPU)")
+                                            subtitle: "\(pkg.id) ready")
             ContinuedProcessing.load.finish(success: true)
 
-            // GPU stage 2 (VAE decoder) in the background — a
-            // generation that reaches final decode first waits for
-            // it inside the vendored decodeToImages(), as in
-            // Build 6. Log-only; the bridge's LOAD record is the
-            // warm path's job. Superseded by the swap (which bumps
-            // the generation), it skips quietly.
-            Task.detached(priority: .utility) {
-                let stage2Start = Date()
-                do {
-                    try pipeline.loadStage2Resources { timing in
-                        if let component = LoadComponent.fromVendoredName(timing.component) {
-                            book.record(component, ms: timing.milliseconds)
+            // — Stage 2: VAE decoder in the background —
+            if box.beginStage2(generation: generation) {
+                Task.detached(priority: .utility) {
+                    let stage2Start = Date()
+                    var stage2Error: String? = nil
+                    do {
+                        try pipeline.loadStage2Resources { timing in
+                            if let component = LoadComponent.fromVendoredName(timing.component) {
+                                book.record(component, ms: timing.milliseconds)
+                            }
                         }
+                    } catch {
+                        stage2Error = error.localizedDescription
                     }
-                    if box.isCurrentGeneration(generation) {
-                        recorder.logCell(String(format: "pipeline GPU stage 2 OK (VAE resident on GPU pipeline): %.0f ms", Date().timeIntervalSince(stage2Start) * 1000))
+                    let stage2Ms = Date().timeIntervalSince(stage2Start) * 1000
+                    let totalMs = Date().timeIntervalSince(loadStart) * 1000
+                    let peakDuringLoad = sampler.stop()
+                    let footprintAfter = physFootprintBytes()
+                    // Superseded (package switched / Retry) while
+                    // stage 2 ran: the newer load owns the record.
+                    guard box.finishStage2(generation: generation,
+                                           error: stage2Error) else {
+                        recorder.logCell("stage 2 settled for a superseded \(pkg.id) load — record skipped")
+                        return
                     }
-                } catch {
-                    if box.isCurrentGeneration(generation) {
-                        recorder.logCell("pipeline GPU stage 2 FAILED: \(error.localizedDescription) — the VAE load is retried at first decode")
+                    if let stage2Error {
+                        recorder.logCell("pipeline stage 2 FAILED: \(stage2Error) — pipeline stays warm for generation; the VAE load is retried at first decode")
+                    } else {
+                        recorder.logCell(String(format: "pipeline stage 2 OK (fully resident): %.0f ms [%@], total load %.0f ms, peak footprint %d bytes", stage2Ms, book.formatted(), totalMs, peakDuringLoad))
                     }
+                    // The load itself gets a run record, so
+                    // runs.csv carries the resident footprint
+                    // evidence (peak_footprint_bytes = sampled
+                    // peak across both stages, total_ms = load
+                    // start → stage 2 settled) plus the Build 6
+                    // stage/component breakdown.
+                    recorder.appendRecord(RunRecord(
+                        candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
+                        promptIndex: -1, prompt: "", seed: 0, steps: 0,
+                        runKind: "load", ttfpMs: -1, stepTimesMs: [],
+                        taesdDecodeTimesMs: [], previewsDecoded: 0,
+                        finalDecodeMs: 0, totalMs: totalMs,
+                        peakFootprintBytes: peakDuringLoad,
+                        thermalSummary: "", producedImage: false,
+                        failure: "staged parallel load (reduceMemory off): stage 1 "
+                            + String(format: "%.0f ms, stage 2 %.0f ms; footprint ", stage1Ms, stage2Ms)
+                            + "before \(footprintBefore) B, after \(footprintAfter) B"
+                            + (stage2Error.map { "; stage 2 FAILED: \($0)" } ?? ""),
+                        loadStage1Ms: stage1Ms, loadStage2Ms: stage2Ms,
+                        loadComponentMs: book.formatted(),
+                        loadCold: recorder.isColdLaunch))
                 }
             }
             return true
         } catch {
-            // Superseded mid-load (package switch): the newer load
-            // owns the box, the marker and the failure surface —
-            // discard quietly rather than failing its load.
-            guard box.isCurrentGeneration(generation) else {
-                _ = sampler.stop()
-                if box.currentBridgeContext() === context {
-                    box.setBridgeContext(nil)
-                }
-                recorder.logCell("GPU bridge load for \(pkg.id) superseded — its failure (\(error.localizedDescription)) discarded with it")
-                return false
-            }
             let loadMs = Date().timeIntervalSince(loadStart) * 1000
             let peakDuringLoad = sampler.stop()
             recorder.clearLoadMarker()
-            recorder.logCell("pipeline GPU bridge load FAILED (stage 0): \(error.localizedDescription)")
+            recorder.logCell("pipeline load FAILED (stage 1): \(error.localizedDescription)")
             recorder.appendRecord(RunRecord(
                 candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
                 promptIndex: -1, prompt: "", seed: 0, steps: 0,
@@ -958,288 +702,30 @@ final class HarnessEngine: ObservableObject {
                 finalDecodeMs: 0, totalMs: loadMs,
                 peakFootprintBytes: peakDuringLoad,
                 thermalSummary: "", producedImage: false,
-                failure: "GPU bridge load failed (stage 0): \(error.localizedDescription)",
+                failure: "pipeline load failed (stage 1): \(error.localizedDescription)",
                 loadComponentMs: book.formatted(),
-                loadGpuReadyMs: -1, loadCold: context.cold))
-            box.setBridgeContext(nil)
+                loadCold: recorder.isColdLaunch))
             box.failLoad(error.localizedDescription)
             ContinuedProcessing.load.finish(success: false)
             return false
         }
     }
 
-    /// Build a pipeline for a package with the given compute
-    /// units. reduceMemory stays FALSE (Build 5): loaded models
-    /// stay loaded. Safety disabled and no ControlNet, as before.
-    nonisolated static func makePipeline(pkg: DiscoveredPackage,
-                                         units: MLComputeUnits) throws -> StableDiffusionPipeline {
-        let mlConfig = MLModelConfiguration()
-        mlConfig.computeUnits = units
-        return try StableDiffusionPipeline(
-            resourcesAt: pkg.url, controlNet: [],
-            configuration: mlConfig, disableSafety: true,
-            reduceMemory: false)
-    }
-
-    /// The background ANE warm. Runs only in phase warmingANE
-    /// (startAneWarm sent the trigger). Sequence — the memory
-    /// design is the point:
-    ///   1. Marker (phase "ane") written, GPU pipeline taken out
-    ///      of the box and UNLOADED. Only now does the ANE load
-    ///      start: peak during the warm = ONE pipeline's load over
-    ///      the app baseline, the proven Build 6 shape.
-    ///   2. ANE staged load (Build 6 split, per-component timing
-    ///      into the bridge context's book). Abort is checked at
-    ///      the stage-1 boundary: if a Generate arrived, the ANE
-    ///      attempt is discarded and the GPU pipeline reloads.
-    ///   3. ANE stage 1 lands → stored as active, phase readyANE,
-    ///      marker cleared; stage 2 (VAE) finishes in a sub-task
-    ///      that writes the LOAD record (Build 6 pattern — a kill
-    ///      during stage 2 still leaves the stage-1 log line).
-    ///   4. ANE load throws → phase recoveringGPU → GPU pipeline
-    ///      reloaded and stored → degradedGPU, LOAD record carries
-    ///      the failure and the "staying on GPU" verdict. A GPU
-    ///      reload failure is the only path to box.failLoad.
-    nonisolated static func performAneWarm(pkg: DiscoveredPackage,
-                                           box: PipelineBox,
-                                           recorder: RunRecorder) async {
-        guard box.bridgePhase() == .warmingANE else {
-            // A Generate tap aborted the swap BEFORE this task
-            // started (phase already back to loadingGPU) — but the
-            // GPU pipeline never left the box, so settle the
-            // machine back to readyGPU and let the tap generate.
-            if box.bridgePhase() == .loadingGPU, box.snapshot() != nil {
-                box.bridgeSend(.gpuLoadSucceeded)
-                recorder.logCell("ANE warm aborted before it started — GPU pipeline still resident, nothing to restore")
-            }
-            return
-        }
-        // The bridge context from stage 0 (sampler still running);
-        // a re-warm after an abort has none — make a warm-window
-        // context carrying the original gpu-ready figure forward.
-        let context: BridgeLoadContext
-        let isRewarm: Bool
-        if let existing = box.currentBridgeContext(), existing.packageID == pkg.id {
-            context = existing
-            isRewarm = false
-        } else {
-            let s = LoadFootprintSampler()
-            s.start()
-            context = BridgeLoadContext(packageID: pkg.id, loadStart: Date(),
-                                        cold: false, sampler: s)
-            context.gpuReadyMs = box.lastGpuReadyMs()
-            box.setBridgeContext(context)
-            isRewarm = true
-        }
-        recorder.markLoadStarted(LoadMarker(
-            candidateID: pkg.id,
-            startedAt: ISO8601DateFormatter().string(from: Date()),
-            footprintBeforeBytes: physFootprintBytes(),
-            phase: "ane"))
-        let gpuPipeline = box.takeActivePipelineForSwap()
-        let swapGeneration = box.currentGeneration()
-        if let gpuPipeline {
-            gpuPipeline.unloadResources()
-        }
-        recorder.logCell("ANE warm: GPU pipeline unloaded — loading the ANE pipeline (staged, single-pipeline memory budget)")
-
-        // Shared GPU-restore path for the abort and failure exits.
-        func restoreGPU(reason: String, aneError: String?) async -> Bool {
-            do {
-                let gpu = try makePipeline(pkg: pkg, units: .cpuAndGPU)
-                try gpu.loadStage1Resources()
-                guard box.isCurrentGeneration(swapGeneration) else {
-                    gpu.unloadResources()
-                    return false
-                }
-                // TAESD stayed in the box across the swap; re-store
-                // with the box's current decoder.
-                box.store(pipeline: gpu, taesd: box.currentTAESD(), kind: .gpu)
-                box.bridgeSend(.gpuLoadSucceeded)
-                recorder.clearLoadMarker()
-                // GPU VAE back in the background (wait-at-decode
-                // covers the gap), log-only.
-                Task.detached(priority: .utility) {
-                    try? gpu.loadStage2Resources()
-                }
-                let totalMs = Date().timeIntervalSince(context.loadStart) * 1000
-                let peak = context.sampler.stop()
-                recorder.logCell("ANE warm \(reason) — GPU pipeline restored and active; \(aneError.map { "ANE error: \($0)" } ?? "the swap was aborted by a Generate tap")")
-                recorder.appendRecord(RunRecord(
-                    candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
-                    promptIndex: -1, prompt: "", seed: 0, steps: 0,
-                    runKind: "load", ttfpMs: -1, stepTimesMs: [],
-                    taesdDecodeTimesMs: [], previewsDecoded: 0,
-                    finalDecodeMs: 0, totalMs: totalMs,
-                    peakFootprintBytes: peak,
-                    thermalSummary: "", producedImage: false,
-                    failure: "GPU-first bridge: GPU ready in "
-                        + String(format: "%.0f ms; ANE warm %@ — staying on the GPU pipeline%@",
-                                 context.gpuReadyMs, reason,
-                                 aneError.map { " (ANE load failed: \($0))" } ?? ""),
-                    loadStage1Ms: context.aneStage1Ms,
-                    loadStage2Ms: context.aneStage2Ms,
-                    loadComponentMs: context.aneBook.formatted(),
-                    loadGpuReadyMs: context.gpuReadyMs,
-                    loadCold: context.cold))
-                box.setBridgeContext(nil)
-                return true
-            } catch {
-                let peak = context.sampler.stop()
-                recorder.clearLoadMarker()
-                recorder.logCell("GPU restore after ANE warm \(reason) FAILED: \(error.localizedDescription)")
-                recorder.appendRecord(RunRecord(
-                    candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
-                    promptIndex: -1, prompt: "", seed: 0, steps: 0,
-                    runKind: "load-failed", ttfpMs: -1, stepTimesMs: [],
-                    taesdDecodeTimesMs: [], previewsDecoded: 0,
-                    finalDecodeMs: 0,
-                    totalMs: Date().timeIntervalSince(context.loadStart) * 1000,
-                    peakFootprintBytes: peak,
-                    thermalSummary: "", producedImage: false,
-                    failure: "GPU restore failed after ANE warm \(reason): \(error.localizedDescription)",
-                    loadGpuReadyMs: context.gpuReadyMs,
-                    loadCold: context.cold))
-                box.setBridgeContext(nil)
-                box.failLoad(error.localizedDescription)
-                return false
-            }
-        }
-
-        do {
-            let ane = try makePipeline(pkg: pkg, units: .cpuAndNeuralEngine)
-            let stage1Start = Date()
-            try ane.loadStage1Resources { timing in
-                if let component = LoadComponent.fromVendoredName(timing.component) {
-                    context.aneBook.record(component, ms: timing.milliseconds)
-                }
-            }
-            context.aneStage1Ms = Date().timeIntervalSince(stage1Start) * 1000
-
-            // Abort check at the stage boundary: a Generate tap
-            // during the warm discards this attempt (its compile
-            // cache persists — the next warm is faster) and the
-            // GPU pipeline comes back instead.
-            if box.swapAbortRequested() {
-                ane.unloadResources()
-                _ = await restoreGPU(reason: "aborted by a Generate tap", aneError: nil)
-                return
-            }
-            guard box.isCurrentGeneration(swapGeneration) else {
-                ane.unloadResources()
-                _ = context.sampler.stop()
-                if box.currentBridgeContext() === context {
-                    box.setBridgeContext(nil)
-                }
-                recorder.logCell("ANE warm for \(pkg.id) superseded by a newer load — discarded, no record")
-                return
-            }
-            box.store(pipeline: ane, taesd: box.currentTAESD(), kind: .ane)
-            box.bridgeSend(.aneLoadSucceeded)
-            box.rememberGpuReadyMs(context.gpuReadyMs)
-            recorder.clearLoadMarker()
-            recorder.logCell(String(format: "pipeline ANE stage 1 OK (swapped in): %.0f ms [%@] — ANE pipeline is now active; VAE loading in background", context.aneStage1Ms, context.aneBook.formatted()))
-
-            // Stage 2 (VAE) in the background; its completion
-            // writes the bridge's LOAD record (or the "ane-warm"
-            // record for a re-warm), exactly as Build 6's stage 2
-            // wrote the load record.
-            if box.beginStage2(generation: swapGeneration) {
-                Task.detached(priority: .utility) {
-                    let stage2Start = Date()
-                    var stage2Error: String? = nil
-                    do {
-                        try ane.loadStage2Resources { timing in
-                            if let component = LoadComponent.fromVendoredName(timing.component) {
-                                context.aneBook.record(component, ms: timing.milliseconds)
-                            }
-                        }
-                    } catch {
-                        stage2Error = error.localizedDescription
-                    }
-                    context.aneStage2Ms = Date().timeIntervalSince(stage2Start) * 1000
-                    let totalMs = Date().timeIntervalSince(context.loadStart) * 1000
-                    let peak = context.sampler.stop()
-                    let footprintAfter = physFootprintBytes()
-                    guard box.finishStage2(generation: swapGeneration,
-                                           error: stage2Error) else {
-                        recorder.logCell("ANE stage 2 settled for a superseded \(pkg.id) load — record skipped")
-                        return
-                    }
-                    if let stage2Error {
-                        recorder.logCell("pipeline ANE stage 2 FAILED: \(stage2Error) — ANE pipeline stays active; the VAE load is retried at first decode")
-                    } else {
-                        recorder.logCell(String(format: "pipeline ANE stage 2 OK (fully resident): %.0f ms, bridge total %.0f ms, peak footprint %d bytes across the whole bridge window", context.aneStage2Ms, totalMs, peak))
-                    }
-                    recorder.appendRecord(RunRecord(
-                        candidateID: pkg.id, cellLabel: "LOAD-\(pkg.id)",
-                        promptIndex: -1, prompt: "", seed: 0, steps: 0,
-                        runKind: isRewarm ? "ane-warm" : "load",
-                        ttfpMs: -1, stepTimesMs: [],
-                        taesdDecodeTimesMs: [], previewsDecoded: 0,
-                        finalDecodeMs: 0, totalMs: totalMs,
-                        peakFootprintBytes: peak,
-                        thermalSummary: "", producedImage: false,
-                        failure: "GPU-first bridge: GPU ready in "
-                            + String(format: "%.0f ms (%@ launch); ANE staged load stage 1 %.0f ms, stage 2 %.0f ms%@; footprint after %lld B",
-                                             context.gpuReadyMs,
-                                             context.cold ? "cold" : "warm",
-                                             context.aneStage1Ms, context.aneStage2Ms,
-                                             isRewarm ? " (peak sampled across the warm window only)" : "",
-                                             footprintAfter)
-                            + (stage2Error.map { "; ANE stage 2 FAILED: \($0)" } ?? ""),
-                        loadStage1Ms: context.aneStage1Ms,
-                        loadStage2Ms: context.aneStage2Ms,
-                        loadComponentMs: context.aneBook.formatted(),
-                        loadGpuReadyMs: context.gpuReadyMs,
-                        loadCold: context.cold))
-                    box.setBridgeContext(nil)
-                }
-            } else {
-                // Superseded between the ANE store and the stage-2
-                // begin (package switch): no record from this
-                // context — but the sampler must not run forever.
-                _ = context.sampler.stop()
-                if box.currentBridgeContext() === context {
-                    box.setBridgeContext(nil)
-                }
-            }
-        } catch {
-            // ANE load failed: degrade to GPU, never crash, never
-            // loop. The machine moves warmingANE → recoveringGPU
-            // → degradedGPU inside restoreGPU.
-            box.bridgeSend(.aneLoadFailed)
-            _ = await restoreGPU(reason: "failed", aneError: error.localizedDescription)
-        }
-    }
-
     /// Wait for / trigger a warm pipeline for `pkg` from a worker
-    /// task. Whichever pipeline is active (GPU or ANE) serves the
-    /// generation. During the ANE swap the tap ABORTS the swap and
-    /// waits for the GPU pipeline to come back — it never fails
-    /// because a swap was in flight. Returns false only on a real
-    /// load failure (bridge phase .failed).
+    /// task. If another load is in flight, poll it; if none, load
+    /// here. Returns false on load failure.
     nonisolated static func ensureWarm(pkg: DiscoveredPackage,
                                        box: PipelineBox,
                                        recorder: RunRecorder) async -> Bool {
-        while true {
-            if let snap = box.snapshot(), snap.packageID == pkg.id { return true }
-            switch box.bridgePhase() {
-            case .failed:
-                return false
-            case .warmingANE:
-                box.requestSwapAbort()
+        if box.state().warmPackageID == pkg.id { return true }
+        if box.state().loading {
+            while box.state().loading {
                 try? await Task.sleep(nanoseconds: 100_000_000)
-            case .loadingGPU, .recoveringGPU:
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            case .idle, .readyGPU, .readyANE, .degradedGPU:
-                // No pipeline stored for this package and no load
-                // in flight (nothing started, or the stored
-                // pipeline belongs to another package): run the
-                // bridge here.
-                return await performBridgeLoad(pkg: pkg, box: box, recorder: recorder)
+                if box.state().warmPackageID == pkg.id { return true }
             }
+            return box.state().warmPackageID == pkg.id
         }
+        return await performLoad(pkg: pkg, box: box, recorder: recorder)
     }
 
     private func startWarmTimer() {
@@ -1305,11 +791,24 @@ final class HarnessEngine: ObservableObject {
             await MainActor.run {
                 self.isWarm = true
                 self.isLoadingPipeline = false
-                self.warmStage = "\(pkg.id) warm (\(snap.kind.label)) — ready, generation starts instantly"
+                self.warmStage = "\(pkg.id) warm — ready, generation starts instantly"
             }
-            recorder.logCell("demo generating on the \(snap.kind.label) pipeline")
             let pipeline = snap.pipeline
             let taesd = snap.taesd
+            // Build 8: mark the demo run BEFORE generating — the
+            // same killed-run protection the cell has. If the
+            // process dies inside generateImages, the next launch
+            // recovers this marker as a "killed" DEMO record
+            // instead of the run leaving no trace at all (exactly
+            // the Build 7 crash shape: the demo recorded nothing).
+            recorder.markRunStarted(.init(
+                candidateID: spec.id, cellLabel: "DEMO",
+                promptIndex: 0, prompt: prompt, seed: seed,
+                steps: steps,
+                startedAt: ISO8601DateFormatter().string(from: Date())))
+            let collector = StepCollector()
+            let samplers = RunSamplers()
+            samplers.start()
             ContinuedProcessing.generation.submit(
                 title: "Generating image",
                 subtitle: "Step 0/\(steps)",
@@ -1333,6 +832,9 @@ final class HarnessEngine: ObservableObject {
 
                 images = try pipeline.generateImages(configuration: config) { progress in
                     let now = Date()
+                    collector.lock.lock()
+                    collector.callbackTimes.append((progress.step, now))
+                    collector.lock.unlock()
                     let elapsedMs = now.timeIntervalSince(runStart) * 1000
                     guard let taesd,
                           cadence.shouldDecode(nowMs: elapsedMs),
@@ -1340,6 +842,13 @@ final class HarnessEngine: ObservableObject {
                           let decoded = taesd.decode(latent: latent) else {
                         return true
                     }
+                    collector.lock.lock()
+                    collector.taesdTimesMs.append(decoded.ms)
+                    collector.previewsDecoded += 1
+                    if collector.firstPreviewAt == nil {
+                        collector.firstPreviewAt = now
+                    }
+                    collector.lock.unlock()
                     let displayStep = min(progress.step + 1, steps)
                     recorder.savePNG(decoded.image, to: recorder
                         .runDir(cellLabel: "DEMO", promptIndex: 0, seed: seed)
@@ -1370,14 +879,45 @@ final class HarnessEngine: ObservableObject {
             recorder.logCell(String(format: "demo done: seed %d, total %.0f ms, final: %@%@",
                                     seed, totalMs, finalImage != nil ? "yes" : "no",
                                     failure.isEmpty ? "" : ", failure: \(failure)"))
+            // Build 8: the demo appends a full run record, like a
+            // cell run (run_kind "demo") — timing, previews, TTFP,
+            // footprint peak, thermal, outcome. Builds 4–7 wrote
+            // only the log line above, so a demo crash produced no
+            // runs.csv evidence (both Build 7 reviewers flagged
+            // this). The marker written before generation is
+            // cleared now that the record exists.
+            let (peak, thermal) = samplers.stop()
+            collector.lock.lock()
+            let callbacks = collector.callbackTimes
+            let taesdTimes = collector.taesdTimesMs
+            let previews = collector.previewsDecoded
+            let firstPreview = collector.firstPreviewAt
+            collector.lock.unlock()
+            var stepTimes: [Double] = []
+            var prev = runStart
+            for entry in callbacks {
+                stepTimes.append(entry.at.timeIntervalSince(prev) * 1000)
+                prev = entry.at
+            }
+            recorder.appendRecord(RunRecord(
+                candidateID: spec.id, cellLabel: "DEMO",
+                promptIndex: 0, prompt: prompt, seed: seed,
+                steps: steps, runKind: "demo",
+                ttfpMs: firstPreview.map { $0.timeIntervalSince(runStart) * 1000 } ?? -1,
+                stepTimesMs: stepTimes, taesdDecodeTimesMs: taesdTimes,
+                previewsDecoded: previews,
+                finalDecodeMs: max(0, totalMs - stepTimes.reduce(0, +)),
+                totalMs: totalMs, peakFootprintBytes: peak,
+                thermalSummary: ThermalSummary.summarize(thermal),
+                producedImage: finalImage != nil,
+                failure: failure))
+            recorder.clearMarker()
             ContinuedProcessing.generation.finish(success: finalImage != nil)
             await MainActor.run {
                 self.isDemoRunning = false
                 self.demoShimmer = false
+                self.completedRuns = recorder.loadRecords().count
                 self.stopDemoTimer()
-                // Build 7: a completed generation on the GPU
-                // pipeline is the ANE warm's primary trigger.
-                self.noteGenerationActivityCompleted()
                 if let finalImage {
                     self.demoCanvas = UIImage(cgImage: finalImage)
                     self.demoBlur = 0
@@ -1462,7 +1002,6 @@ final class HarnessEngine: ObservableObject {
                 self.isLoadingPipeline = false
                 self.statusLine = "Running \(cell.label)…"
             }
-            recorder.logCell("cell generating on the \(snap.kind.label) pipeline")
             let pipeline = snap.pipeline
             let taesd = snap.taesd
             let collector = StepCollector()
@@ -1583,9 +1122,6 @@ final class HarnessEngine: ObservableObject {
                 self.isRunning = false
                 self.statusLine = "Cell \(cell.label) finished."
                 self.progressText = ""
-                // Build 7: cell completion is also a generation-
-                // completed trigger for the ANE warm.
-                self.noteGenerationActivityCompleted()
             }
         }
     }

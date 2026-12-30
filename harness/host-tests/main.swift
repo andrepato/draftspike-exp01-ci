@@ -419,33 +419,15 @@ check(build5Record.totalMs == 70123 && build5Record.loadStage1Ms == -1
       && build5Record.loadStage2Ms == -1 && build5Record.loadComponentMs == "",
       "a Build 5-shaped record (no load keys) still decodes, with defaults")
 
-// MARK: - Build 7: GPU-first bridge — marker phase, cold flag,
-// record fields, state machine
-
-// Load marker phase: roundtrip, pre-Build-7 JSON (no phase key)
-// decodes as the stage-0 behaviour, and the killed record text
-// distinguishes a killed ANE warm from a killed first load.
-let aneMarker = LoadMarker(candidateID: "A1",
-                           startedAt: "2026-12-27T21:00:00Z",
-                           footprintBeforeBytes: 987_654,
-                           phase: "ane")
-let aneMarkerData = aneMarker.encoded()
-check(aneMarkerData != nil && LoadMarker.decoded(from: aneMarkerData!) == aneMarker,
-      "load marker with phase roundtrips")
-let preB7MarkerJSON = """
-{"candidateID":"A1","startedAt":"2026-12-21T20:00:00Z","footprintBeforeBytes":123456789}
-"""
-let preB7Marker = LoadMarker.decoded(from: Data(preB7MarkerJSON.utf8))
-check(preB7Marker != nil && preB7Marker!.phase == nil
-      && preB7Marker!.candidateID == "A1",
-      "a pre-Build-7 marker (no phase key) still decodes, phase nil")
-let killedWarm = aneMarker.killedLoadRecord()
-check(killedWarm.runKind == "killed-load"
-      && killedWarm.failure.contains("background ANE warm")
-      && killedWarm.failure.contains("already generating on the GPU"),
-      "killed ANE-warm record says the app was already generating on GPU")
-check(marker.killedLoadRecord().failure.contains("killed during pipeline load"),
-      "a phase-less marker keeps the Build 4-6 killed-load wording")
+// MARK: - Build 7/8: cold flag, legacy record fields, marker
+// back-compat — and Build 8: the demo run record
+//
+// Build 8 removed the GPU bridge (and with it the BridgeState-
+// Machine and the load marker's "phase" key) but kept Build 7's
+// load_cold flag and per-file export. The load_gpu_ready_ms
+// field is LEGACY: Build 8 never writes it, but Build 7 records
+// on André's phone must still decode and round-trip losslessly,
+// and no runs.csv column may move.
 
 // Cold launch: only a truly empty store with no markers is cold.
 check(ColdLaunch.isCold(priorResultsExist: false, priorMarkerExisted: false),
@@ -463,13 +445,13 @@ bridgeRecord.loadGpuReadyMs = 4200.5
 bridgeRecord.loadCold = true
 let bridgeDecoded = try! JSONDecoder().decode(RunRecord.self,
     from: JSONEncoder().encode(bridgeRecord))
-check(bridgeDecoded == bridgeRecord, "bridge load record JSON roundtrip keeps gpu-ready + cold")
+check(bridgeDecoded == bridgeRecord, "Build 7-shaped record roundtrips losslessly (gpu-ready + cold preserved)")
 check(RunRecord.csvHeader.hasSuffix(",load_stage1_ms,load_stage2_ms,load_components_ms,load_gpu_ready_ms,load_cold"),
-      "csv: Build 7 columns append after Build 6's, positions unchanged")
+      "csv: Build 7 columns append after Build 6's, positions unchanged (Build 8 keeps them)")
 check(bridgeRecord.csvRow().hasSuffix(",4200.5,1"),
-      "csv: bridge row ends with gpu_ready then cold=1")
+      "csv: a Build 7 row ends with gpu_ready then cold=1")
 check(record.csvRow().hasSuffix(",-1.0,0"),
-      "csv: ordinary runs record -1 gpu-ready and cold=0")
+      "csv: Build 8 records write the legacy gpu-ready default -1 and cold=0 unless the load was cold")
 let build6JSON = """
 {"candidateID":"A1","cellLabel":"LOAD-A1","promptIndex":-1,"prompt":"",\
 "seed":0,"steps":0,"runKind":"load","ttfpMs":-1,"stepTimesMs":[],\
@@ -483,60 +465,65 @@ check(build6Record.loadGpuReadyMs == -1 && build6Record.loadCold == false
       && build6Record.loadStage1Ms == 20000,
       "a Build 6-shaped record (no gpu/cold keys) still decodes, with defaults")
 
-// Bridge state machine: the full happy path, the abort path, the
-// degraded path, and invalid events as no-ops.
-var bridge = BridgeStateMachine()
-check(bridge.phase == .idle && bridge.phase.activeKind == nil,
-      "bridge starts idle, nothing generatable")
-check(bridge.send(.generationCompleted) == .idle,
-      "bridge: generationCompleted in idle is a no-op")
-check(bridge.send(.start) == .loadingGPU && bridge.phase.generationsMustWait,
-      "bridge: start -> loadingGPU, generations wait")
-check(bridge.send(.gpuLoadSucceeded) == .readyGPU
-      && bridge.phase.activeKind == .gpu && bridge.phase.canStartAneWarm,
-      "bridge: GPU ready -> readyGPU, GPU active, warm may start")
-check(bridge.send(.idleTimeout) == .warmingANE
-      && bridge.phase.activeKind == nil && bridge.phase.generationsMustWait,
-      "bridge: idle timeout starts the warm; during it nothing is active and taps wait/abort")
-check(bridge.send(.aneLoadSucceeded) == .readyANE && bridge.phase.activeKind == .ane,
-      "bridge: ANE landed -> readyANE, ANE active")
-check(bridge.send(.generationCompleted) == .readyANE && bridge.send(.idleTimeout) == .readyANE,
-      "bridge: readyANE is terminal — stale triggers are no-ops")
-check(bridge.send(.reset) == .idle, "bridge: reset -> idle (package switch)")
+// A full Build 7-shaped LOAD record (every Build 7 key present,
+// incl. a real gpu-ready figure and cold=1) decodes under Build 8
+// with every value intact — the phone's Build 7 rows survive the
+// upgrade and the first Build 8 append.
+let build7JSON = """
+{"candidateID":"A1","cellLabel":"LOAD-A1","promptIndex":-1,"prompt":"",\
+"seed":0,"steps":0,"runKind":"load","ttfpMs":-1,"stepTimesMs":[],\
+"taesdDecodeTimesMs":[],"previewsDecoded":0,"finalDecodeMs":0,\
+"totalMs":51234,"peakFootprintBytes":1600000000,"thermalSummary":"",\
+"producedImage":false,"failure":"GPU-first bridge","loadStage1Ms":30000,\
+"loadStage2Ms":8000,"loadComponentMs":"UNet=29000.0",\
+"loadGpuReadyMs":4200.5,"loadCold":true}
+"""
+let build7Record = try! JSONDecoder().decode(RunRecord.self, from: Data(build7JSON.utf8))
+check(build7Record.loadGpuReadyMs == 4200.5 && build7Record.loadCold == true
+      && build7Record.totalMs == 51234 && build7Record.loadStage1Ms == 30000,
+      "a Build 7-shaped record decodes under Build 8 with gpu-ready + cold intact")
 
-var abortBridge = BridgeStateMachine()
-abortBridge.send(.start); abortBridge.send(.gpuLoadSucceeded)
-check(abortBridge.send(.generationCompleted) == .warmingANE,
-      "bridge: first completed generation triggers the warm")
-check(abortBridge.send(.generateRequestedWhileWarming) == .loadingGPU,
-      "bridge: a Generate tap during the warm aborts back to loadingGPU")
-check(abortBridge.send(.gpuLoadSucceeded) == .readyGPU,
-      "bridge: abort + GPU reload lands in readyGPU, NOT degraded (an abort is not a failure)")
-check(abortBridge.send(.generationCompleted) == .warmingANE
-      && abortBridge.send(.aneLoadSucceeded) == .readyANE,
-      "bridge: after an abort the warm can be re-attempted and succeed")
+// Load marker back-compat: a leftover Build 7 marker carries a
+// "phase" key the Build 8 LoadMarker no longer models. Synthesized
+// Codable ignores the unknown key, so the marker still decodes —
+// and its killed-load record gets the standard Build 4-6 wording
+// (Build 8 has no ANE warm to pause; any leftover marker blocks
+// auto pre-warm until manual Retry).
+let build7MarkerJSON = """
+{"candidateID":"A1","startedAt":"2026-12-27T21:00:00Z","footprintBeforeBytes":987654,"phase":"ane"}
+"""
+let build7Marker = LoadMarker.decoded(from: Data(build7MarkerJSON.utf8))
+check(build7Marker != nil && build7Marker!.candidateID == "A1"
+      && build7Marker!.footprintBeforeBytes == 987_654,
+      "a Build 7 marker (with phase key) still decodes under Build 8")
+check(build7Marker?.killedLoadRecord().failure.contains("killed during pipeline load") == true,
+      "a recovered Build 7 marker gets the standard killed-load wording in Build 8")
 
-var failBridge = BridgeStateMachine()
-failBridge.send(.start); failBridge.send(.gpuLoadSucceeded); failBridge.send(.idleTimeout)
-check(failBridge.send(.aneLoadFailed) == .recoveringGPU && failBridge.phase.generationsMustWait,
-      "bridge: ANE failure -> recoveringGPU, generations wait for the restore")
-check(failBridge.send(.gpuLoadSucceeded) == .degradedGPU && failBridge.phase.activeKind == .gpu,
-      "bridge: GPU restored -> degradedGPU, generating on GPU")
-check(failBridge.send(.generationCompleted) == .degradedGPU
-      && failBridge.send(.idleTimeout) == .degradedGPU,
-      "bridge: degradedGPU is terminal — no warm retry loop this launch")
-
-var deadBridge = BridgeStateMachine()
-deadBridge.send(.start)
-check(deadBridge.send(.gpuLoadFailed) == .failed && deadBridge.phase.activeKind == nil,
-      "bridge: GPU stage-0 failure -> failed, nothing generatable")
-check(deadBridge.send(.start) == .loadingGPU,
-      "bridge: Retry from failed re-runs the whole bridge")
-var deadRestore = BridgeStateMachine()
-deadRestore.send(.start); deadRestore.send(.gpuLoadSucceeded)
-deadRestore.send(.idleTimeout); deadRestore.send(.aneLoadFailed)
-check(deadRestore.send(.gpuLoadFailed) == .failed,
-      "bridge: GPU restore failure after an ANE failure -> failed (the honest end state)")
+// MARK: - Build 8: the demo run record
+//
+// Builds 4-7 wrote NO RunRecord for the demo — the Build 7 crash
+// happened inside a demo generation and left no runs.csv trail.
+// Build 8's demo appends a record with run_kind "demo" and writes
+// a run marker first (a mid-demo kill recovers as "killed", like
+// a cell run). These checks pin the record's shape.
+var demoRecord = record
+demoRecord.cellLabel = "DEMO"
+demoRecord.promptIndex = 0
+demoRecord.runKind = "demo"
+let demoDecoded = try! JSONDecoder().decode(RunRecord.self,
+    from: JSONEncoder().encode(demoRecord))
+check(demoDecoded == demoRecord, "demo record JSON roundtrip")
+check(demoRecord.csvRow().contains(",DEMO,0,"),
+      "csv: demo row carries the DEMO label and prompt index 0")
+check(demoRecord.csvRow().contains(",demo,"),
+      "csv: demo row's run_kind column reads demo")
+var demoFail = demoRecord
+demoFail.producedImage = false
+demoFail.failure = "generation failed: some error"
+let demoFailDecoded = try! JSONDecoder().decode(RunRecord.self,
+    from: JSONEncoder().encode(demoFail))
+check(demoFailDecoded == demoFail && demoFailDecoded.failure.contains("generation failed"),
+      "a failed demo record roundtrips with its failure text")
 
 print(failures == 0 ? "ALL HOST TESTS PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

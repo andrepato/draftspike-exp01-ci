@@ -2,8 +2,9 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// DraftSpike Build 7 UI (bridge warm-up narration + per-file
-/// result shares; the zip export is gone).
+/// DraftSpike Build 8 UI (Build 6 ANE staged warm-up narration +
+/// per-file result shares; the zip export is gone, and so is
+/// Build 7's GPU bridge — see HarnessEngine's header).
 ///
 /// PRIMARY: the zero-wait demo — André's frontier experience
 /// (Grok Imagine / Draw Things). A prompt field + Generate; on tap
@@ -59,7 +60,7 @@ struct ContentView: View {
                         Text(failure).font(.footnote).foregroundStyle(.red)
                         Button("Retry load") { engine.retryPrewarm() }
                     }
-                    Text("Build 7 bridge: the model first loads on the GPU (seconds, even on a cold install) so generation starts fast; the faster ANE pipeline then warms in the background and takes over. Generate never fails for a load: if warm-up is still running, the shimmer frame appears instantly and generation starts the moment a pipeline is ready.")
+                    Text("The model loads once, in the background, when the app opens — with the system progress popup (BGContinued) if you leave the app. Generate never waits for a load: if warm-up is still running, the shimmer frame appears instantly and generation starts the moment the model is warm.")
                         .font(.footnote)
                 }
 
@@ -130,7 +131,7 @@ struct ContentView: View {
                 }
 
                 Section("Results") {
-                    Text("The two text artifacts, shared one at a time — each is a few KB and drops straight into chat. (Build 7 removed the old zip export: the PNGs bloated it past the upload limit.) A crash during load still leaves the log, and the log is the evidence — it shares on its own.")
+                    Text("The two text artifacts, shared one at a time — each is a few KB and drops straight into chat. (The old whole-folder zip export was removed in Build 7: the PNGs bloated it past the upload limit.) A crash during load still leaves the log, and the log is the evidence — it shares on its own.")
                         .font(.footnote)
                     Button("Share runs.csv") { runFileExport(.runsCSV) }
                         .disabled(engine.isBusy)

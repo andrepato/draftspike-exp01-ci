@@ -35,12 +35,14 @@ final class RunRecorder {
     /// recovered: the previous process died inside loadResources().
     /// HarnessEngine reads this and does NOT auto-retry the pre-warm
     /// (no crash loop) — it shows the failure + a manual Retry.
-    /// Build 7: a marker with phase "ane" is treated differently
-    /// (the app was already generating on GPU; only the warm is
-    /// paused for one launch) — see HarnessEngine.init.
+    /// Build 8: a leftover Build 7 marker (it carries a "phase" key
+    /// the Build 8 LoadMarker no longer models) still decodes —
+    /// synthesized Codable ignores the unknown key — and gets this
+    /// same standard treatment.
     private(set) var recoveredLoadMarker: LoadMarker?
 
-    /// Build 7: true when this launch is a genuine first launch —
+    /// Build 7 (kept by Build 8): true when this launch is a
+    /// genuine first launch —
     /// the results store held nothing and no marker existed when
     /// the app started (fresh install). Evaluated in init BEFORE
     /// the recovery appends below write anything, so a delete +
@@ -183,7 +185,7 @@ final class RunRecorder {
         }
     }
 
-    // MARK: - Export (Build 7: per-file shares, no zip)
+    // MARK: - Export (per-file shares, no zip — Build 7, kept by Build 8)
 
     /// One results file to share, in place: runs.csv or
     /// cell-log.txt at its stable path under the results folder.

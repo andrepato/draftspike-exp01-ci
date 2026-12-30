@@ -131,15 +131,13 @@ public struct RunRecord: Codable, Equatable {
     /// Per-component load durations, "TextEncoder=…;UNet=…;…", ms,
     /// in LoadPlan order (LoadTimingBook.formatted()).
     public var loadComponentMs: String = ""
-    /// Build 7: the GPU-first bridge. Milliseconds from load start
-    /// (load marker written) until the GPU pipeline's stage 1
-    /// (text encoder + UNet) and the TAESD decoder had landed and
-    /// the pipeline was stored ready-to-generate — the figure
-    /// André's "generating within 20 s of a cold install" goal is
-    /// judged on. -1 on records that are not bridge loads, and on
-    /// a bridge load whose GPU stage never landed. The ANE stage
-    /// fields above describe the FINAL resident (ANE) pipeline's
-    /// staged load, which follows in the background.
+    /// LEGACY (Build 7, retained by Build 8): the GPU-first
+    /// bridge's load-start → GPU-ready figure. Build 8 removed
+    /// the bridge, so nothing writes this any more — every Build 8
+    /// record carries the default -1. The field, its JSON key and
+    /// its runs.csv column (load_gpu_ready_ms) are KEPT so Build 7
+    /// records on André's phone round-trip losslessly and no CSV
+    /// column ever moves. Do not reuse it for a new meaning.
     public var loadGpuReadyMs: Double = -1
     /// Build 7: true when this load ran on a genuine first launch
     /// — no prior runs/store existed when the app started (fresh
@@ -522,37 +520,19 @@ public struct LoadMarker: Codable, Equatable {
     /// phys_footprint sampled immediately before load, bytes.
     /// -1 = unavailable.
     public var footprintBeforeBytes: Int64
-    /// Build 7: which load phase the marker brackets — "gpu" (the
-    /// bridge's stage-0 GPU load; a leftover blocks auto pre-warm,
-    /// the Build 4–6 behaviour) or "ane" (the background ANE warm;
-    /// a leftover only pauses the warm for one launch — the app
-    /// was already generating on the GPU pipeline, so blocking the
-    /// whole pre-warm would punish a working app). Builds 4–6
-    /// wrote no phase; nil decodes as the stage-0 behaviour.
-    public var phase: String? = nil
 
-    public init(candidateID: String, startedAt: String,
-                footprintBeforeBytes: Int64, phase: String? = nil) {
+    public init(candidateID: String, startedAt: String, footprintBeforeBytes: Int64) {
         self.candidateID = candidateID
         self.startedAt = startedAt
         self.footprintBeforeBytes = footprintBeforeBytes
-        self.phase = phase
     }
 
-    // Custom Decodable so markers written before Build 7 (no
-    // phase key) still decode; Encodable stays synthesized (it
-    // omits the key when phase is nil).
-    private enum CodingKeys: String, CodingKey {
-        case candidateID, startedAt, footprintBeforeBytes, phase
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        candidateID = try c.decode(String.self, forKey: .candidateID)
-        startedAt = try c.decode(String.self, forKey: .startedAt)
-        footprintBeforeBytes = try c.decode(Int64.self, forKey: .footprintBeforeBytes)
-        phase = try c.decodeIfPresent(String.self, forKey: .phase)
-    }
+    // Build 8: the bridge's marker `phase` key is gone with the
+    // bridge. Synthesized Codable ignores unknown keys, so a
+    // leftover Build 7 marker (which carries "phase": "gpu"/"ane")
+    // still decodes here and gets the standard killed-load
+    // treatment — the Build 4–6 behaviour for ANY leftover marker
+    // (record appended, no auto-retry, manual Retry only).
 
     public func encoded() -> Data? { try? JSONEncoder().encode(self) }
 
@@ -562,29 +542,17 @@ public struct LoadMarker: Codable, Equatable {
 
     /// The record appended when a leftover marker is recovered.
     public func killedLoadRecord() -> RunRecord {
-        let failureText: String
-        if phase == "ane" {
-            failureText = "process ended during the background ANE warm "
-                + "(load-in-progress marker left at relaunch; jetsam or "
-                + "suspension suspected) — the app was already generating "
-                + "on the GPU pipeline; candidate \(candidateID) ANE warm "
-                + "started \(startedAt), footprint before warm "
-                + "\(footprintBeforeBytes) bytes. The ANE warm is paused "
-                + "for the next launch only (no warm crash-loop)."
-        } else {
-            failureText = "killed during pipeline load (load-in-progress marker "
-                + "left at relaunch; jetsam during loadResources/ANE compile "
-                + "suspected) — candidate \(candidateID) load started \(startedAt), "
-                + "footprint before load \(footprintBeforeBytes) bytes"
-        }
-        return RunRecord(
+        RunRecord(
             candidateID: candidateID, cellLabel: "LOAD-\(candidateID)",
             promptIndex: -1, prompt: "", seed: 0, steps: 0,
             runKind: "killed-load", ttfpMs: -1, stepTimesMs: [],
             taesdDecodeTimesMs: [], previewsDecoded: 0, finalDecodeMs: 0,
             totalMs: 0, peakFootprintBytes: footprintBeforeBytes,
             thermalSummary: "", producedImage: false,
-            failure: failureText)
+            failure: "killed during pipeline load (load-in-progress marker "
+                + "left at relaunch; jetsam during loadResources/ANE compile "
+                + "suspected) — candidate \(candidateID) load started \(startedAt), "
+                + "footprint before load \(footprintBeforeBytes) bytes")
     }
 }
 
@@ -879,150 +847,15 @@ public enum TAESDConversion {
     }
 }
 
-// MARK: - GPU-first bridge state machine (Build 7)
+// MARK: - (removed in Build 8) GPU-first bridge
 //
-// André's goal (2026-12-27): generating within 20 s of a COLD
-// install. A cold ANE compile of the A1 UNet cannot hit that on
-// the iPhone 13's A15 — but the GPU/Metal path compiles in
-// seconds. Build 7 therefore loads in three acts:
-//
-//   Stage 0 (GPU bridge): the pipeline loads with .cpuAndGPU
-//     compute units and the app is ready-to-generate the moment
-//     its stage 1 (TE + UNet) lands. load_gpu_ready_ms measures
-//     load start → this moment. The VAE follows in the background
-//     (wait-at-decode, as in Build 6).
-//   ANE warm (background): triggered by the first completed
-//     generation, or by 20 s idle on the GPU pipeline. It UNLOADS
-//     the GPU pipeline first and only then loads the ANE pipeline
-//     (Build 6's staged load) — the two UNets are never resident
-//     together. Resident weights are ~930 MB per pipeline (305 MB
-//     TE + 623 MB UNet on disk); both at once plus activations
-//     would peak far above the proven single-pipeline load peak
-//     on the 4 GB phone — the exact jetsam shape that killed
-//     Builds 3/4. The price is a not-ready GAP after first
-//     readiness — and a Generate tapped during the gap ABORTS the
-//     swap: the ANE attempt is discarded (its compile cache
-//     persists, so the next attempt is faster), the GPU pipeline
-//     reloads in seconds, and the tap generates on GPU. A tap
-//     never FAILS because a swap is in flight, and a generation
-//     already running always finishes on the pipeline it started.
-//   Swap: when the ANE stage 1 lands it becomes the active
-//     pipeline and the bridge is done (readyANE). If the ANE load
-//     FAILS, the GPU pipeline is reloaded and the bridge lands in
-//     degradedGPU for the rest of the launch — generating works,
-//     a clear log line says why, and nothing retries in a loop.
-//
-// The machine is pure and Foundation-only so the host tests pin
-// every transition; HarnessEngine owns the timers, tasks and
-// pipelines and only ever SENDS events. An event that is invalid
-// in the current phase is a NO-OP — racing completions (a stale
-// generation-finished arriving after the swap, a second idle
-// timer) must never corrupt the bridge.
-
-public enum PipelineKind: String, Equatable {
-    case gpu, ane
-    public var label: String { self == .gpu ? "GPU" : "ANE" }
-}
-
-public enum BridgePhase: String, Equatable {
-    /// No load started (or reset by a package switch).
-    case idle
-    /// Stage 0 in flight: nothing generatable yet.
-    case loadingGPU
-    /// GPU pipeline resident and active; ANE warm not started.
-    case readyGPU
-    /// GPU unloaded, ANE staged load in flight; generations wait
-    /// (and a Generate tap aborts the swap — see the machine).
-    case warmingANE
-    /// ANE warm failed; the GPU pipeline is being reloaded.
-    case recoveringGPU
-    /// ANE pipeline resident and active. Terminal (success).
-    case readyANE
-    /// ANE warm failed and the GPU pipeline was restored; the app
-    /// generates on GPU for the rest of this launch. Terminal.
-    case degradedGPU
-    /// The GPU stage-0 load itself failed. Retry re-runs the
-    /// whole bridge.
-    case failed
-
-    /// The pipeline generations may use in this phase, if any.
-    public var activeKind: PipelineKind? {
-        switch self {
-        case .readyGPU, .degradedGPU: return .gpu
-        case .readyANE: return .ane
-        case .idle, .loadingGPU, .warmingANE, .recoveringGPU, .failed: return nil
-        }
-    }
-
-    /// True while a load or swap is in flight and a generation
-    /// must wait rather than start.
-    public var generationsMustWait: Bool {
-        switch self {
-        case .loadingGPU, .warmingANE, .recoveringGPU: return true
-        case .idle, .readyGPU, .readyANE, .degradedGPU, .failed: return false
-        }
-    }
-
-    /// True only in the one phase the ANE warm may start from.
-    public var canStartAneWarm: Bool { self == .readyGPU }
-}
-
-public enum BridgeEvent: Equatable {
-    case start
-    case gpuLoadSucceeded
-    case gpuLoadFailed
-    /// A demo/cell activity completed while on the GPU pipeline.
-    case generationCompleted
-    /// The post-ready idle timer fired while on the GPU pipeline.
-    case idleTimeout
-    /// A Generate was requested during the ANE warm: abort the
-    /// swap and return to the GPU pipeline.
-    case generateRequestedWhileWarming
-    case aneLoadSucceeded
-    case aneLoadFailed
-    case reset
-}
-
-public struct BridgeStateMachine: Equatable {
-    public private(set) var phase: BridgePhase = .idle
-
-    public init() {}
-
-    /// Send an event; returns the resulting phase. Invalid
-    /// (event, phase) pairs are no-ops by design (see header).
-    @discardableResult
-    public mutating func send(_ event: BridgeEvent) -> BridgePhase {
-        switch (phase, event) {
-        case (_, .reset):
-            phase = .idle
-        case (.idle, .start), (.failed, .start):
-            phase = .loadingGPU
-        case (.loadingGPU, .gpuLoadSucceeded):
-            phase = .readyGPU
-        case (.loadingGPU, .gpuLoadFailed):
-            phase = .failed
-        case (.readyGPU, .generationCompleted), (.readyGPU, .idleTimeout):
-            phase = .warmingANE
-        case (.warmingANE, .generateRequestedWhileWarming):
-            // Back to loadingGPU: the warm task discards the ANE
-            // attempt and reloads the GPU pipeline; its
-            // gpuLoadSucceeded lands in readyGPU (NOT degraded —
-            // an abort is not a failure).
-            phase = .loadingGPU
-        case (.warmingANE, .aneLoadSucceeded):
-            phase = .readyANE
-        case (.warmingANE, .aneLoadFailed):
-            phase = .recoveringGPU
-        case (.recoveringGPU, .gpuLoadSucceeded):
-            phase = .degradedGPU
-        case (.recoveringGPU, .gpuLoadFailed):
-            phase = .failed
-        default:
-            break
-        }
-        return phase
-    }
-}
+// Build 7's BridgeStateMachine / BridgePhase / BridgeEvent /
+// PipelineKind lived here. Build 8 removes the bridge ENTIRELY
+// (André's order 2026-12-30, both reviewers' recommendation):
+// its .cpuAndGPU pipeline is what aborted inside MPSGraph on
+// the first UNet prediction of André's cold-install test
+// (crashlog-build7-2026-12-30/VERDICT.md). No GPU-configured
+// pipeline is constructed anywhere in the app from Build 8 on.
 
 // MARK: - Thermal timeline summary
 
