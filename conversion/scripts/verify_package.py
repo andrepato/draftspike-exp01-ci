@@ -51,7 +51,10 @@ def main():
     REFERENCE = {
         "A1": ("stabilityai/sd-turbo", 4, 0.0, "lcm"),
         "A2": ("stabilityai/sd-turbo", 4, 0.0, "lcm"),
-        "A3": ("SimianLuo/LCM_Dreamshaper_v7", 4, 1.5, "lcm"),
+        # A3 = DreamShaper 8 LCM (reviewer-specified 2026-12-30),
+        # pinned at 4645d8bc6a8e6b106d21606d63e8460cdad4f1a6 by the
+        # conversion snapshot; LCM scheduler pairing as for C1.
+        "A3": ("Lykon/dreamshaper-8-lcm", 4, 1.5, "lcm"),
         "B1": ("segmind/tiny-sd", 8, 7.5, "dpm"),
         "B2": ("segmind/tiny-sd", 8, 7.5, "dpm"),
         "C1": ("Lykon/dreamshaper-8-lcm", 4, 1.5, "lcm"),

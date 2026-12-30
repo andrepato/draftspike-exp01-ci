@@ -26,12 +26,13 @@
 #                                          256² 4-bit" in the original
 #                                          Exp-01 table — that slot was
 #                                          never converted. A3 is now
-#                                          the canonical LCM-distilled
-#                                          SD 1.5 checkpoint (see the
+#                                          DreamShaper 8 LCM (see the
 #                                          A3 line below for the exact
 #                                          checkpoint + why), same
-#                                          contract family as A1:
-#                                          SPLIT_EINSUM, CPU_AND_NE,
+#                                          contract family as A1 but
+#                                          SPLIT_EINSUM_V2 attention
+#                                          (reviewer contract
+#                                          2026-12-30), CPU_AND_NE,
 #                                          batch-1.)
 #   B1  Tiny-SD    256²  6-bit  batch-2   + TAESD swap on device
 #   B2  Tiny-SD    256²  4-bit  batch-2   + TAESD swap on device
@@ -44,19 +45,31 @@
 set -euo pipefail
 
 ID="${1:?candidate id required (A1 A2 A3 B1 B2 C1)}"
+ATTN="SPLIT_EINSUM"
 
 case "$ID" in
   A1) MODEL="stabilityai/sd-turbo";            LAT=48; BITS=6; BATCH1="--unet-batch-one" ;;
   A2) MODEL="stabilityai/sd-turbo";            LAT=32; BITS=6; BATCH1="--unet-batch-one" ;;
-  # latent-consistency/lcm-sd1.5 does NOT exist (HF API: 401
-  # Repository Not Found, from this VM and from the CI runner,
-  # run 52743642889). Per the task's fallback clause, A3 uses the
-  # LCM authors' canonical full LCM SD 1.5 checkpoint instead:
-  # SimianLuo/LCM_Dreamshaper_v7 (LatentConsistencyModelPipeline,
-  # SD 1.5 architecture, LCMScheduler original_inference_steps=50),
-  # pinned at revision a85df6a8bd976cdd08b4fd8f3b73f229c9e54df5
-  # (HF main, 2026-12-30).
-  A3) MODEL="SimianLuo/LCM_Dreamshaper_v7";    LAT=64; BITS=6; BATCH1="--unet-batch-one" ;;
+  # Checkpoint history (2026-12-30): the Build 9 brief named
+  # latent-consistency/lcm-sd1.5, which does NOT exist on HF
+  # (401 Repository Not Found; the LCM org ships only LoRAs +
+  # SDXL/SSD-1B full models). An interim substitution
+  # (SimianLuo/LCM_Dreamshaper_v7) was superseded the same day
+  # by the Claude+Codex reviewer POVs, which specified
+  # DreamShaper 8 LCM — final: Lykon/dreamshaper-8-lcm, pinned
+  # at revision 4645d8bc6a8e6b106d21606d63e8460cdad4f1a6 by the
+  # snapshot pre-seed below (torch2coreml has no revision
+  # flag). Same checkpoint Exp 01 converted as C1, but A3's
+  # contract differs: batch-1 UNet + SPLIT_EINSUM_V2.
+  # Decisive config fact: this UNet's time_cond_proj_dim is
+  # null, so guidance is REAL classifier-free guidance — no
+  # LCM w-embedding input exists to mishandle (the interim
+  # LCM_Dreamshaper_v7 UNet has time_cond_proj_dim = 256).
+  # The repo ships a PNDM scheduler config; the documented
+  # pairing for this checkpoint — and Exp 01's verified C1
+  # treatment — is the LCM scheduler (original 50), which the
+  # verifier's REFERENCE table and the harness both use.
+  A3) MODEL="Lykon/dreamshaper-8-lcm";         LAT=64; BITS=6; BATCH1="--unet-batch-one"; ATTN="SPLIT_EINSUM_V2" ;;
   B1) MODEL="segmind/tiny-sd";                 LAT=32; BITS=6; BATCH1="" ;;
   B2) MODEL="segmind/tiny-sd";                 LAT=32; BITS=4; BATCH1="" ;;
   C1) MODEL="Lykon/dreamshaper-8-lcm";         LAT=64; BITS=6; BATCH1="" ;;
@@ -99,6 +112,40 @@ echo "MLSD conversion ref: $(git -C "$MLSD_DIR" rev-parse HEAD)"
 pip install -r conversion/requirements.txt
 python -c "import torch, numpy, coremltools, sklearn; print('env:', torch.__version__, numpy.__version__, coremltools.__version__, sklearn.__version__)"
 
+# A3 only — pinned-revision snapshot + fp16-variant pre-seed.
+# torch2coreml's get_pipeline hardcodes variant="fp16", and
+# diffusers 0.30.2 makes a missing fp16 variant a hard error
+# (run 52744132526). dreamshaper-8-lcm ships NO fp16-variant
+# files either (repo file list checked 2026-12-30) — C1 escaped
+# this in Dec 19 only because the env then resolved an older
+# diffusers where it was still a warning. The variant selects
+# FILENAMES only (weights load with torch_dtype=float16 either
+# way), so: snapshot the checkpoint at the pinned revision into
+# a local dir, symlink each component's fp16 name to its default
+# file, and convert from the local dir. The snapshot also pins
+# the revision exactly (torch2coreml has no revision flag).
+# The manifest keeps the canonical HF id@revision as provenance.
+MANIFEST_MODEL="$MODEL"
+if [ "$ID" = "A3" ]; then
+  SNAP="conversion/models/A3"
+  python3 - <<'PYEOF'
+from huggingface_hub import snapshot_download
+snapshot_download("Lykon/dreamshaper-8-lcm",
+                  revision="4645d8bc6a8e6b106d21606d63e8460cdad4f1a6",
+                  local_dir="conversion/models/A3")
+PYEOF
+  while IFS= read -r f; do
+    case "$f" in
+      *.fp16.safetensors) continue ;;
+    esac
+    link="${f%.safetensors}.fp16.safetensors"
+    [ -e "$link" ] || ln -s "$(basename "$f")" "$link"
+  done < <(find "$SNAP" -name "*.safetensors" -type f)
+  find "$SNAP" -name "*.fp16.safetensors" | sort
+  MODEL="$(pwd)/$SNAP"
+  MANIFEST_MODEL="Lykon/dreamshaper-8-lcm@4645d8bc6a8e6b106d21606d63e8460cdad4f1a6"
+fi
+
 # SPLIT_EINSUM (v1): v2 requires latent width multiple of 512 in the
 # flattened attention — impossible at 256²/384² (see A1 model card).
 # CPU_AND_NE: the iPhone target. --bundle-resources-for-swift-cli emits
@@ -109,7 +156,7 @@ python -c "import torch, numpy, coremltools, sklearn; print('env:', torch.__vers
 (cd "$MLSD_DIR" && python -m python_coreml_stable_diffusion.torch2coreml \
   --model-version "$MODEL" \
   --convert-unet --convert-text-encoder --convert-vae-decoder \
-  --attention-implementation SPLIT_EINSUM \
+  --attention-implementation "$ATTN" \
   --quantize-nbits "$BITS" \
   --latent-h "$LAT" --latent-w "$LAT" \
   $BATCH1 \
@@ -126,7 +173,7 @@ mkdir -p "$OUT/package"
 cp -R "$PKG_DIR"/. "$OUT/package"/
 
 python3 conversion/scripts/make_manifest.py "$OUT/package" \
-  --candidate "$ID" --model "$MODEL" --latent "$LAT" --bits "$BITS" \
+  --candidate "$ID" --model "$MANIFEST_MODEL" --latent "$LAT" --bits "$BITS" \
   > "$OUT/conversion-manifest.json"
 
 # A3 only — TAESD wiring gap in the INSTALLED workflow (2026-12-30):
