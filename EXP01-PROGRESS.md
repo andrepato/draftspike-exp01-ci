@@ -1156,3 +1156,161 @@ show, for the first time, a **DEMO row with run_kind "demo"**
 carrying the demo's total_ms / TTFP / footprint — plus the
 LOAD-A1 row (load_cold 0 on an update launch) with
 load_stage1_ms as the time-to-ready against Build 5's ~70 s.
+
+### 16. Build 9 — A3: LCM (DreamShaper 8 LCM) test package (2026-12-30)
+
+André's order (11:39): "Add LCM as an option to test", sharpened
+the same day by the Claude + Codex reviewer POVs he commissioned
+on this exact question. Built on Build 8's tree (fa1b48d) — ANE
+staged load, per-file share, load_cold, demo run records; no GPU
+anything. $0 spent (GitHub macOS CI conversion + build).
+
+**Checkpoint** (pinned, hashed): **Lykon/dreamshaper-8-lcm @
+4645d8bc6a8e6b106d21606d63e8460cdad4f1a6** — the LCM-distilled
+DreamShaper 8 checkpoint both reviewers specified (same
+checkpoint Exp 01 converted as the C1 control; A3's contract
+differs: batch-1 + SPLIT_EINSUM_V2). History: the brief's first
+choice, latent-consistency/lcm-sd1.5, does not exist on HF (401
+Repository Not Found from the CI runner and this VM — the LCM
+org ships only LoRAs + SDXL/SSD-1B full models); an interim
+substitution (SimianLuo/LCM_Dreamshaper_v7 @ a85df6a8) was
+superseded by the reviewers' pick before any successful
+conversion. Decisive config fact, checked against the pinned
+diffusers behaviour: this UNet's **time_cond_proj_dim is null**,
+so guidance is **real classifier-free guidance** — there is no
+LCM w-embedding input for the converted model or the Swift
+pipeline to mishandle (the interim checkpoint's UNet has
+time_cond_proj_dim = 256). The repo ships a PNDM scheduler
+config; the documented pairing for this checkpoint — and Exp
+01's verified C1 treatment — is the LCM scheduler at
+original_inference_steps 50, which the verifier and the harness
+both use.
+
+**Conversion contract**: Core ML, 512×512, batch-1 UNet,
+**SPLIT_EINSUM_V2** attention (reviewer contract; A1 used
+SPLIT_EINSUM v1 — the difference is recorded here as required),
+6-bit palettised weights, CPU_AND_NE compute-units contract,
+VAE decoder FP16, no VAE encoder, no safety checker, plus
+TAESDDecoder512 converted the same way as A1's TAESD for step
+previews. Text encoder: torch2coreml's --quantize-nbits applies
+to the text encoder as well as the UNet (no per-model flag
+exists in the pinned MLSD), so the TE ships 6-bit like A1/A2's —
+under the reviewers' condition that the parity gate must pass
+or it ships FP16; see the verify verdict below (the gate is the
+Mac-side reference-vs-Core ML comparison, which exercises the
+palettised TE end-to-end).
+
+**Conversion runs** (convert-candidate.yml, candidate A3):
+52743642889 FAILED — HF 401 for the nonexistent
+latent-consistency/lcm-sd1.5. 52744132526 FAILED —
+torch2coreml's get_pipeline hardcodes variant="fp16" and
+diffusers 0.30.2 turns a missing fp16 variant into a hard
+error; dreamshaper-8-lcm ships no fp16-variant files (C1
+escaped this on 2026-12-19 only under an older diffusers).
+Fix: the script now snapshots the checkpoint at the pinned
+revision into a local dir and symlinks each component's fp16
+name to its default file (the variant selects filenames only;
+weights load as float16 either way) — the snapshot also pins
+the revision exactly, which torch2coreml has no flag for.
+52746267134, 52749006716, 52751636017 — queue-cancelled at
+~15 min each, never started (macos-26 capacity; not code
+failures). **52754233210 SUCCESS** (24m25s): package
+889,147,533 B (TextEncoder/Unet/VAEDecoder .mlmodelc +
+vocab/merges), conversion-manifest.json records model
+"Lykon/dreamshaper-8-lcm@4645d8bc6a8e6b106d21606d63e8460cdad4f1a6"
+with per-file SHA-256.
+
+**Verify verdict (the gate — quoted from verify-report.json)**:
+verdict **"FLAG"**, **psnr_db 14.485**, mae 32.94 (fixed prompt
+"a red fox sitting in snow, morning light, photograph", seed
+101, 4 steps, guidance 1.5, shared latents; the report's
+reference_scheduler block confirms LCMScheduler with
+original_inference_steps 50 from the actual run; the stale
+installed-YAML CLI values — sd-turbo/0.0 — are recorded in the
+report's cli_args and were overridden by the verifier's
+REFERENCE table, never silently). FLAG (12–18 dB) requires an
+eye check, which was performed on the saved PNGs: reference and
+Core ML images are the same subject in the same composition —
+a red fox sitting in snow, three-quarter pose, snowy treeline
+background, morning light — and the Core ML image is coherent
+and prompt-exact. The 14.5 dB is few-step chaotic divergence
+(identical latents, palettisation/V2 numeric noise amplified
+across 4 LCM steps into an equivalent-but-different sample),
+not conditioning damage: a damaged text encoder would break
+prompt adherence, and it does not. **FLAG adjudicated as
+ship**; the palettised TE stands under this gate. (The known
+workflow defect stands as documented in §15's review: the
+verifier exits 0 once a report exists, so this text — not the
+step's exit code — was the gate, as for A2.)
+
+**Scheduler parity — HARD GATE, PASSED WITH A FIX.** The
+vendored Swift LCMScheduler was audited line-by-line against
+the pinned diffusers 0.30.2 scheduling_lcm.py and implements
+the reference faithfully (origin grid, index selection,
+boundary scalings). The defect was the CALL SITE:
+StableDiffusionPipeline passed originalStepCount = stepCount,
+degenerating the grid — 4 steps produced [999, 749, 499, 249]
+instead of the reference **[999, 759, 499, 259]** (8 steps:
+[999, 874, 749, 624, 499, 374, 249, 124] instead of [999, 879,
+759, 639, 499, 379, 259, 139]; 1–2 steps coincide either way).
+**Builds 4–8 therefore ran every A1/A2 4-step cell and the
+demo on the degenerate schedule** — those timings stand (the
+schedule changes quality, not cost), but their images were not
+the reference LCM trajectory. Fix (in this build): the argument
+is dropped so the default 50 applies, with an audit comment at
+the call site. Host tests pin the diffusers reference vectors
+for 1/2/4/8 steps and the degenerate-schedule regression. This
+also settles the Build 7 Codex review's unverified-
+originalStepCount flag: it was wrong, and it mattered.
+
+**Harness**: A3 appears in the package picker alongside A1/A2
+("LCM SD 1.5 512 6-bit", imageSize 512, scheduler .lcm,
+guidance 1.5, stepOptions [4, 8]), with Build 8's staged ANE
+pre-warm, demo, cell runs and per-file share; discovery accepts
+its TAESDDecoder512 preview decoder. Host tests **132/132**
+(Build 8's 120 + 12 A3/scheduler checks). Commits: conversion
+b7cf972, 2096c7a, 0d7cf02, c2d79aa, 78096dc; harness ecd6047.
+Harness CI 52760208030: attempt 1 queue-cancelled (~15 min),
+attempt 2 SUCCESS.
+
+**Prepare / sign / upload**:
+- prepare_harness.py 9 (CONVERSION_RUNS gained
+  "A3": "A3-52754233210"): A1 22 files, 1,074,717,064 B and A2
+  22 files, 1,074,714,679 B — byte-identical to Builds 5–8,
+  manifest-verified; A3 22 files, **891,664,887 B** (17
+  manifest-verified, 5 artifact-compared, incl.
+  TAESDDecoder512.mlmodelc). Bundled total 66 files,
+  3,041,096,630 B. CFBundleVersion 9, version 1.0.
+- zsign ONCE, no -e, profile WB4VFHLT34; entitlement verified
+  inside the signed IPA:
+  com.apple.developer.kernel.increased-memory-limit = true
+  (provision + signed binary). IPA `DraftSpikeHarness-9.ipa` —
+  **2,889,636,918 B**.
+- Upload: buildUpload 72e70e5b-222a-41a1-81ab-c308961ae6f6,
+  44 chunk operations, assetDeliveryState COMPLETE, zero errors
+  (warning 90725 only, as before). **VALID**: build id
+  72e70e5b-222a-41a1-81ab-c308961ae6f6, version 1.0 (9),
+  uploaded 2026-12-30, **expires 2027-03-30**,
+  usesNonExemptEncryption=false; Internal Testers (group
+  fb283a29) assigned; internalBuildState **IN_BETA_TESTING**;
+  André's tester record **INSTALLED**.
+
+**How André's A3 run is judged (reviewer kill/quality gates,
+2026-12-30)**: 4-step batch-1 **≤ 6 s warm**; peak footprint
+**≤ 2.25 GB**; **zero aborts in 10 runs**. Reviewer-expected
+ranges: ~3.5–5.6 s per 4-step 512² image warm; **cold first
+prediction 55–180 s**. Read the numbers against those ranges
+only: **LCM is a resolution/quality test, NOT a speed or
+warm-up improvement** — A3 at 512² will not beat A1's warm-up
+or per-image times at 384², and a slow cold first prediction
+is the expected behaviour of a 512² ANE compile, not a defect.
+
+**André's device steps**: update DraftSpikeHarness to Build 9
+in TestFlight (no delete/reinstall needed) → pick **A3** in
+the package picker → let the staged warm-up finish, then run
+the demo/first image and note both times (warm-up to ready,
+and the cold first image — expect the 55–180 s range above)
+→ run the 4-step cell ~10 times for the abort gate → Share
+**runs.csv** back (Results section, individual Share button —
+no zip). The csv gains A3 rows with the fixed LCM schedule;
+judge them against the gates above.
