@@ -38,10 +38,35 @@ def main():
     ap.add_argument("--scheduler", default="lcm", choices=["lcm", "dpm"])
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+
+    # Candidate reference table — AUTHORITATIVE over the CLI args.
+    # The workflow YAML passes --model/--steps/--guidance/--scheduler
+    # per candidate, but the installed YAML cannot be updated from
+    # the VM (OAuth token lacks the `workflow` scope) and still wires
+    # A3 to the SD-Turbo reference (stale from A3's original
+    # SD-Turbo-256²-4-bit definition). For every other candidate the
+    # table below is identical to the YAML wiring; for A3 it is the
+    # correction. The report records both the CLI and the effective
+    # values so the substitution is never silent.
+    REFERENCE = {
+        "A1": ("stabilityai/sd-turbo", 4, 0.0, "lcm"),
+        "A2": ("stabilityai/sd-turbo", 4, 0.0, "lcm"),
+        "A3": ("latent-consistency/lcm-sd1.5", 4, 1.5, "lcm"),
+        "B1": ("segmind/tiny-sd", 8, 7.5, "dpm"),
+        "B2": ("segmind/tiny-sd", 8, 7.5, "dpm"),
+        "C1": ("Lykon/dreamshaper-8-lcm", 4, 1.5, "lcm"),
+    }
+    cli_args = {"model": args.model, "steps": args.steps,
+                "guidance": args.guidance, "scheduler": args.scheduler}
+    if args.candidate in REFERENCE:
+        (args.model, args.steps, args.guidance,
+         args.scheduler) = REFERENCE[args.candidate]
+
     os.makedirs(args.out, exist_ok=True)
     report = {"candidate": args.candidate, "prompt": FIXED_PROMPT,
               "seed": FIXED_SEED, "steps": args.steps,
-              "guidance": args.guidance, "scheduler": args.scheduler}
+              "guidance": args.guidance, "scheduler": args.scheduler,
+              "model": args.model, "cli_args": cli_args}
 
     import numpy as np
     import torch

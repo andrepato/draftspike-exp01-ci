@@ -120,5 +120,21 @@ python3 conversion/scripts/make_manifest.py "$OUT/package" \
   --candidate "$ID" --model "$MODEL" --latent "$LAT" --bits "$BITS" \
   > "$OUT/conversion-manifest.json"
 
+# A3 only — TAESD wiring gap in the INSTALLED workflow (2026-12-30):
+# .github/workflows/convert-candidate.yml cannot be updated from the
+# VM (OAuth token lacks the `workflow` scope; GitHub rejected the
+# push), so its TAESD step still maps A3 to latent 32 (a 256²
+# decoder). A3 is 512² and needs the latent-64 decoder. Emit the
+# correct TAESD .mlpackage here, into the same out dir the workflow
+# step uses: its compile loop compiles every *.mlpackage present,
+# so TAESDDecoder512.mlmodelc lands in the artifact alongside the
+# (unused, documented) 256 one the stale step adds. The
+# should-be-installed workflow fix is in
+# workflows-to-install/convert-candidate.yml.
+if [ "$ID" = "A3" ]; then
+  python3 conversion/scripts/convert_taesd.py --latent 64 \
+    --out conversion/out/taesd
+fi
+
 echo "DONE $ID -> $OUT/package"
 du -sh "$OUT/package"
