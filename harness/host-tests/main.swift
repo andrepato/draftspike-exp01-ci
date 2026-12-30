@@ -37,6 +37,31 @@ check(b1.stepOptions == [4, 8, 25], "Tiny-SD: steps 4/8/25")
 check(b1.scheduler == .dpmSolverMultistep && b1.guidanceScale == 7.5, "Tiny-SD: DPM++, CFG 7.5")
 let c1 = CandidateSpec.named("C1")!
 check(c1.imageSize == 512 && c1.stepOptions == [4, 8] && c1.guidanceScale == 1.5, "C1: 512, steps 4/8, LCM guidance 1.5")
+let a3 = CandidateSpec.named("A3")!
+check(a3.imageSize == 512 && a3.latentSize == 64, "A3 is 512 baked, latent 64")
+check(a3.scheduler == .lcm && a3.guidanceScale == 1.5, "A3: LCM, guidance 1.5 (LCM SD 1.5, reassigned 2026-12-30)")
+check(a3.stepOptions == [4, 8], "A3: steps 4/8 (LCM configuration)")
+check(a3.taesdModelName == "TAESDDecoder512", "A3 TAESD name")
+check(CellSpec.cells(for: a3).map { $0.label } == ["A3-4steps", "A3-8steps"], "A3 cells")
+
+// LCM reference schedule (diffusers 0.30.2 LCMScheduler.set_timesteps;
+// Exp01Core.LCMSchedule). Pins the values the vendored scheduler must
+// produce with original_inference_steps = 50 — and the degenerate
+// schedule the pre-Build-9 wiring (originalStepCount = stepCount)
+// actually produced, so the regression is documented in numbers.
+check(LCMSchedule.timesteps(stepCount: 4) == [999, 759, 499, 259],
+      "LCM reference timesteps, 4 steps, original 50")
+check(LCMSchedule.timesteps(stepCount: 8) == [999, 879, 759, 639, 499, 379, 259, 139],
+      "LCM reference timesteps, 8 steps, original 50")
+check(LCMSchedule.timesteps(stepCount: 2) == [999, 499],
+      "LCM reference timesteps, 2 steps, original 50")
+check(LCMSchedule.timesteps(stepCount: 1) == [999],
+      "LCM reference timesteps, 1 step, original 50")
+check(LCMSchedule.timesteps(stepCount: 4, originalStepCount: 4) == [999, 749, 499, 249],
+      "LCM degenerate schedule of the old wiring (original = stepCount), for the record")
+check(LCMSchedule.timesteps(stepCount: 4, originalStepCount: 4)
+        != LCMSchedule.timesteps(stepCount: 4),
+      "old wiring schedule differs from reference at 4 steps (the Build 9 fix)")
 check(CellSpec.cells(for: a1).count == 3, "3 cells per A candidate")
 check(CellSpec(candidateID: "A2", steps: 4).label == "A2-4steps", "cell label")
 
@@ -171,6 +196,21 @@ check(PackageDiscovery.discover(
         documentsRoot: pkgRoot,
         bundledRoot: bpRoot.appendingPathComponent("nope")).isEmpty,
       "missing bundled root discovers nothing, no crash")
+
+// A3 (LCM SD 1.5, 512²) discovery: complete package + TAESD512.
+let a3Root = tmpRoot.appendingPathComponent("discovery-a3")
+let a3Bundled = a3Root.appendingPathComponent("BundledPackages")
+let a3Docs = a3Root.appendingPathComponent("packages")
+makePackage(a3Bundled.appendingPathComponent("A3"),
+            taesd: "TAESDDecoder512.mlmodelc")
+try! fm.createDirectory(at: a3Docs, withIntermediateDirectories: true)
+let foundA3 = PackageDiscovery.discover(documentsRoot: a3Docs,
+                                        bundledRoot: a3Bundled)
+check(foundA3.map { $0.spec.id } == ["A3"]
+      && foundA3.first?.spec.imageSize == 512
+      && foundA3.first?.hasTAESD == true
+      && foundA3.first?.isBundled == true,
+      "discovery finds the complete bundled A3 with its TAESD512 decoder")
 
 // A Documents import with the same ID overrides the bundled package.
 makePackage(pkgRoot.appendingPathComponent("A1"))

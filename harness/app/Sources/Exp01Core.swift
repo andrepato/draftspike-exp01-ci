@@ -57,8 +57,20 @@ public struct CandidateSpec: Equatable {
                       imageSize: 384, scheduler: .lcm, guidanceScale: 0.0, stepOptions: [1, 2, 4]),
         CandidateSpec(id: "A2", modelLabel: "SD-Turbo 256 6-bit",
                       imageSize: 256, scheduler: .lcm, guidanceScale: 0.0, stepOptions: [1, 2, 4]),
-        CandidateSpec(id: "A3", modelLabel: "SD-Turbo 256 4-bit",
-                      imageSize: 256, scheduler: .lcm, guidanceScale: 0.0, stepOptions: [1, 2, 4]),
+        // A3 REASSIGNED 2026-12-30 (André): was "SD-Turbo 256
+        // 4-bit" in the original §1 table — that slot was never
+        // converted. A3 is now LCM SD 1.5 at 512², 6-bit, batch-1 —
+        // the §3 LCM configuration (steps {4, 8}, guidance 1.5)
+        // previously only carried by the C1 control, but on the
+        // A-family batch-1 contract and with SPLIT_EINSUM_V2.
+        // Checkpoint: Lykon/dreamshaper-8-lcm @ 4645d8bc (the
+        // brief's latent-consistency/lcm-sd1.5 does not exist —
+        // HF 401; DreamShaper 8 LCM was specified by the Claude +
+        // Codex reviewer POVs of 2026-12-30). Its UNet has
+        // time_cond_proj_dim = null → guidance is real CFG,
+        // exercised by the pipeline's serial batch-1 path.
+        CandidateSpec(id: "A3", modelLabel: "LCM SD 1.5 512 6-bit",
+                      imageSize: 512, scheduler: .lcm, guidanceScale: 1.5, stepOptions: [4, 8]),
         CandidateSpec(id: "B1", modelLabel: "Tiny-SD 256 6-bit",
                       imageSize: 256, scheduler: .dpmSolverMultistep, guidanceScale: 7.5, stepOptions: [4, 8, 25]),
         CandidateSpec(id: "B2", modelLabel: "Tiny-SD 256 4-bit",
@@ -69,6 +81,44 @@ public struct CandidateSpec: Equatable {
 
     public static func named(_ id: String) -> CandidateSpec? {
         all.first { $0.id == id }
+    }
+}
+
+// MARK: - LCM reference schedule (diffusers 0.30.2 — audit 2026-12-30)
+
+/// The LCM inference timestep schedule exactly as the reference
+/// implementation computes it (diffusers 0.30.2,
+/// LCMScheduler.set_timesteps, standard path):
+///   origin grid  i * (train / original) - 1  for i in 1...original,
+///   reversed, then indices floor(linspace(0, original, steps,
+///   endpoint: false)) into the reversed grid.
+/// `original` is the scheduler's original_inference_steps — 50 in
+/// the LCMScheduler default AND in lcm-sd1.5's shipped scheduler
+/// config (the Mac-side verify records the effective config in
+/// verify-report.json; the A3 run's report confirms 50).
+///
+/// Build 9 audit finding: the vendored Swift LCMScheduler
+/// implements this algorithm faithfully, but the SD pipeline's
+/// call site passed originalStepCount = the inference step count
+/// itself, degenerating the grid (4 steps -> [999, 749, 499, 249]
+/// instead of [999, 759, 499, 259]). Builds 4–8 therefore ran A1/A2
+/// 4-step cells (and the demo) on the degenerate schedule; 1- and
+/// 2-step schedules coincide with the reference either way. The
+/// call site now uses the default (50), like the XL pipeline in
+/// the same fork always did. This pure function pins the reference
+/// values so the host tests catch any future drift.
+public enum LCMSchedule {
+    public static func timesteps(stepCount: Int,
+                                 originalStepCount: Int = 50,
+                                 trainStepCount: Int = 1000) -> [Int] {
+        guard stepCount > 0, originalStepCount > 0 else { return [] }
+        let ratio = trainStepCount / originalStepCount
+        let origin = (1...originalStepCount).map { $0 * ratio - 1 }
+        let reversed = Array(origin.reversed())
+        return (0..<stepCount).map { i in
+            reversed[Int(Double(i) * Double(originalStepCount)
+                            / Double(stepCount))]
+        }
     }
 }
 

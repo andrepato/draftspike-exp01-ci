@@ -358,7 +358,18 @@ public struct StableDiffusionPipeline: StableDiffusionPipelineProtocol {
             case .pndmScheduler: return PNDMScheduler(stepCount: config.stepCount)
             case .dpmSolverMultistepScheduler: return DPMSolverMultistepScheduler(stepCount: config.stepCount, timeStepSpacing: config.schedulerTimestepSpacing)
             case .discreteFlowScheduler: return DiscreteFlowScheduler(stepCount: config.stepCount, timeStepShift: config.schedulerTimestepShift)
-            case .lcmScheduler: return LCMScheduler(stepCount: config.stepCount, originalStepCount: config.stepCount, randomSource: randomSource(from: config.rngType, seed: config.seed))
+            // DraftSpike Build 9 fix (audit 2026-12-30): do NOT pass
+            // originalStepCount here. This call site previously
+            // passed config.stepCount, which degenerates the LCM
+            // origin grid to the inference step count (4 steps ->
+            // timesteps [999, 749, 499, 249]) instead of the
+            // reference schedule anchored at
+            // original_inference_steps = 50 (diffusers LCMScheduler
+            // default and lcm-sd1.5's shipped config; 4 steps ->
+            // [999, 759, 499, 259]). The XL pipeline below has
+            // always used the default. Exp01Core.LCMSchedule pins
+            // the reference values in the host tests.
+            case .lcmScheduler: return LCMScheduler(stepCount: config.stepCount, randomSource: randomSource(from: config.rngType, seed: config.seed))
             }
         }
 
